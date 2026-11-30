@@ -123,7 +123,7 @@ func (c *CloudflareClient) SyncRecord(ctx context.Context, token, zoneID, name, 
 	}
 
 	if existing != nil {
-		if existing.Content == ip && existing.Proxied == proxied && (existing.TTL == ttl || (proxied && existing.TTL == 1)) {
+		if equalIP(existing.Content, ip) && existing.Proxied == proxied && (existing.TTL == ttl || (proxied && existing.TTL == 1)) {
 			return false, nil
 		}
 		endpoint := fmt.Sprintf("%s/zones/%s/dns_records/%s", c.baseURL, url.PathEscape(zoneID), url.PathEscape(existing.ID))
@@ -219,6 +219,14 @@ func formatCFErrors(errs []cfError) error {
 		parts = append(parts, fmt.Sprintf("[%d] %s", e.Code, e.Message))
 	}
 	return errors.New("cloudflare api error: " + strings.Join(parts, "; "))
+}
+
+func equalIP(a, b string) bool {
+	pa, pb := net.ParseIP(strings.TrimSpace(a)), net.ParseIP(strings.TrimSpace(b))
+	if pa != nil && pb != nil {
+		return pa.Equal(pb)
+	}
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
 }
 
 func ProbeTCP(ctx context.Context, ip string, port int, timeout time.Duration) error {

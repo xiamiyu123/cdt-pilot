@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"net/http"
-	"strconv"
 
 	"github.com/wang4386/CDT-Monitor/internal/ddns"
 	"github.com/wang4386/CDT-Monitor/internal/komari"
@@ -15,7 +14,6 @@ func (s *Server) SetPilotService(ps *pilot.Service) {
 }
 
 func (s *Server) registerPilotRoutes(mux *http.ServeMux) {
-	// Session/plugin check so frontend embedded in Komari iframe skips standalone login form.
 	mux.HandleFunc("GET /api/v1/pilot/session", s.pilotSession)
 
 	// Multi-account traffic pools
@@ -43,9 +41,11 @@ func (s *Server) registerPilotRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) pilotSession(w http.ResponseWriter, r *http.Request) {
+	initialized, _ := s.store.IsInitialized(r.Context())
 	_, viaPlugin := authenticatePluginToken(r)
 	p, err := s.authenticate(r)
 	writeJSON(w, http.StatusOK, map[string]any{
+		"initialized":   initialized,
 		"authenticated": err == nil && p.admin,
 		"via_plugin":    viaPlugin,
 	})
@@ -66,13 +66,14 @@ func (s *Server) pilotSavePool(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if idStr := r.PathValue("id"); idStr != "" {
-		id, err := strconv.ParseInt(idStr, 10, 64)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_id", "无效的池 ID")
+	if r.Method == http.MethodPut {
+		id, ok := pathInt64(w, r, "id")
+		if !ok {
 			return
 		}
 		req.ID = id
+	} else {
+		req.ID = 0
 	}
 	id, err := s.store.SavePool(r.Context(), req)
 	if err != nil {
@@ -83,9 +84,8 @@ func (s *Server) pilotSavePool(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pilotDeletePool(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_id", "无效的池 ID")
+	id, ok := pathInt64(w, r, "id")
+	if !ok {
 		return
 	}
 	if err := s.store.DeletePool(r.Context(), id); err != nil {
@@ -100,17 +100,16 @@ func (s *Server) pilotEvaluatePool(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "pilot_unavailable", "调度服务未启动")
 		return
 	}
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_id", "无效的池 ID")
+	id, ok := pathInt64(w, r, "id")
+	if !ok {
 		return
 	}
-	res, err := s.pilot.EvaluatePool(r.Context(), id)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "evaluate_pool_failed", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
+	// Run asynchronously with detached context so 30s http.Server.WriteTimeout never aborts an ECS handoff.
+	s.pilot.EvaluatePoolAsync(id)
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"accepted": true,
+		"message":  "已提交后台评估，执行详情可在动作日志查看",
+	})
 }
 
 func (s *Server) pilotListDDNS(w http.ResponseWriter, r *http.Request) {
@@ -128,13 +127,14 @@ func (s *Server) pilotSaveDDNS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if idStr := r.PathValue("id"); idStr != "" {
-		id, err := strconv.ParseInt(idStr, 10, 64)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_id", "无效的记录 ID")
+	if r.Method == http.MethodPut {
+		id, ok := pathInt64(w, r, "id")
+		if !ok {
 			return
 		}
 		req.ID = id
+	} else {
+		req.ID = 0
 	}
 	id, err := s.store.SaveDDNSRecord(r.Context(), req)
 	if err != nil {
@@ -145,9 +145,8 @@ func (s *Server) pilotSaveDDNS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pilotDeleteDDNS(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_id", "无效的记录 ID")
+	id, ok := pathInt64(w, r, "id")
+	if !ok {
 		return
 	}
 	if err := s.store.DeleteDDNSRecord(r.Context(), id); err != nil {
@@ -162,9 +161,8 @@ func (s *Server) pilotSyncDDNS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "pilot_unavailable", "调度服务未启动")
 		return
 	}
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_id", "无效的记录 ID")
+	id, ok := pathInt64(w, r, "id")
+	if !ok {
 		return
 	}
 	if err := s.pilot.SyncDDNSRecord(r.Context(), id); err != nil {
@@ -232,9 +230,8 @@ func (s *Server) pilotSaveKomariBinding(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) pilotDeleteKomariBinding(w http.ResponseWriter, r *http.Request) {
-	accountID, err := strconv.ParseInt(r.PathValue("accountId"), 10, 64)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_id", "无效的账号 ID")
+	accountID, ok := pathInt64(w, r, "accountId")
+	if !ok {
 		return
 	}
 	if err := s.store.DeleteKomariBinding(r.Context(), accountID); err != nil {
@@ -249,7 +246,7 @@ func (s *Server) pilotSyncKomari(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "pilot_unavailable", "调度服务未启动")
 		return
 	}
-	if err := s.pilot.SyncKomariBindings(r.Context()); err != nil {
+	if err := s.pilot.SyncKomariBindings(r.Context(), true); err != nil {
 		writeError(w, http.StatusBadGateway, "sync_komari_failed", err.Error())
 		return
 	}

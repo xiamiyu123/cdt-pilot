@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -67,6 +68,43 @@ CREATE TABLE IF NOT EXISTS pilot_komari_bindings (
 
 func (s *Store) migratePilot(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, pilotSchema)
+	return err
+}
+
+// IsAccountInEnabledPool reports whether an account is managed by an enabled traffic pool.
+func (s *Store) IsAccountInEnabledPool(ctx context.Context, accountID int64) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(1)
+		FROM pilot_pool_members m
+		JOIN pilot_pools p ON p.id = m.pool_id
+		WHERE m.account_id = ? AND p.enabled = 1`, accountID).Scan(&count)
+	return count > 0, err
+}
+
+// UpdateInstanceStateOnly updates ECS status and optional public IPs WITHOUT touching
+// accounts.traffic_used or accounts.updated_at (preserving engine.go's CDT poll timer).
+func (s *Store) UpdateInstanceStateOnly(ctx context.Context, id int64, status, publicIP, publicIPv6 string, updateIPv6 bool) error {
+	now := time.Now().UTC().Unix()
+	if publicIP != "" && updateIPv6 {
+		_, err := s.db.ExecContext(ctx,
+			`UPDATE accounts SET instance_status=?, public_ip=?, public_ipv6=?, ip_updated_at=? WHERE id=?`,
+			status, publicIP, publicIPv6, now, id)
+		return err
+	}
+	if publicIP != "" {
+		_, err := s.db.ExecContext(ctx,
+			`UPDATE accounts SET instance_status=?, public_ip=?, ip_updated_at=? WHERE id=?`,
+			status, publicIP, now, id)
+		return err
+	}
+	if updateIPv6 && publicIPv6 != "" {
+		_, err := s.db.ExecContext(ctx,
+			`UPDATE accounts SET instance_status=?, public_ipv6=?, ip_updated_at=? WHERE id=?`,
+			status, publicIPv6, now, id)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET instance_status=? WHERE id=?`, status, id)
 	return err
 }
 
@@ -160,13 +198,33 @@ func (s *Store) SavePool(ctx context.Context, p pool.Pool) (int64, error) {
 
 	var id int64 = p.ID
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		// Enforce cross-pool exclusivity so no account is fought over by two pools.
+		seen := make(map[int64]bool, len(p.Members))
+		for _, m := range p.Members {
+			if m.AccountID <= 0 || seen[m.AccountID] {
+				continue
+			}
+			seen[m.AccountID] = true
+			var otherPoolName string
+			err := tx.QueryRowContext(ctx, `
+				SELECT p.name FROM pilot_pool_members m
+				JOIN pilot_pools p ON p.id = m.pool_id
+				WHERE m.account_id = ? AND m.pool_id != ? LIMIT 1`, m.AccountID, id).Scan(&otherPoolName)
+			if err == nil {
+				return fmt.Errorf("账号 #%d 已属于流量池 %q，不能重复加入多个池", m.AccountID, otherPoolName)
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+
 		if id == 0 {
 			res, err := tx.ExecContext(ctx, `
 				INSERT INTO pilot_pools(name, mode, enabled, active_account_id, balance_interval_hours, balance_delta_gb,
 				                        shift_period, stop_standby, max_start_failures, probe_port, global_fused)
-				VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+				VALUES(?,?,?,?,?,?,?,?,?,?,0)`,
 				p.Name, p.Mode, boolInt(p.Enabled), p.ActiveAccountID, p.BalanceIntervalHours, p.BalanceDeltaGB,
-				p.ShiftPeriod, boolInt(p.StopStandby), p.MaxStartFailures, p.ProbePort, boolInt(p.GlobalFused))
+				p.ShiftPeriod, boolInt(p.StopStandby), p.MaxStartFailures, p.ProbePort)
 			if err != nil {
 				return err
 			}
@@ -187,11 +245,14 @@ func (s *Store) SavePool(ctx context.Context, p pool.Pool) (int64, error) {
 				return err
 			}
 		}
-		for idx, m := range p.Members {
-			pos := m.Position
-			if pos == 0 && idx > 0 {
-				pos = idx
+
+		pos := 0
+		written := make(map[int64]bool, len(p.Members))
+		for _, m := range p.Members {
+			if m.AccountID <= 0 || written[m.AccountID] {
+				continue
 			}
+			written[m.AccountID] = true
 			sv := m.ShiftValue
 			if sv <= 0 {
 				sv = 12
@@ -201,6 +262,7 @@ func (s *Store) SavePool(ctx context.Context, p pool.Pool) (int64, error) {
 				VALUES(?,?,?,?,?)`, id, m.AccountID, pos, sv, m.ConsecutiveFailures); err != nil {
 				return err
 			}
+			pos++
 		}
 		return nil
 	})
@@ -236,6 +298,10 @@ func (s *Store) UpdatePoolRuntime(ctx context.Context, poolID int64, res pool.Re
 func (s *Store) DeletePool(ctx context.Context, poolID int64) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM pilot_pool_members WHERE pool_id=?`, poolID); err != nil {
+			return err
+		}
+		// Disable any DDNS records referencing this deleted pool to prevent orphan syncs.
+		if _, err := tx.ExecContext(ctx, `UPDATE pilot_ddns_records SET enabled=0, last_error='bound pool deleted' WHERE target_type='pool' AND target_id=?`, poolID); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM pilot_pools WHERE id=?`, poolID)
@@ -300,6 +366,9 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 	if rec.TargetType != "account" && rec.TargetType != "pool" {
 		rec.TargetType = "pool"
 	}
+	if rec.TargetID <= 0 {
+		return 0, errors.New("ddns target_id is required")
+	}
 
 	var encToken string
 	if strings.TrimSpace(rec.APIToken) != "" {
@@ -310,6 +379,9 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 		}
 	} else if rec.ID > 0 {
 		_ = s.db.QueryRowContext(ctx, `SELECT api_token FROM pilot_ddns_records WHERE id=?`, rec.ID).Scan(&encToken)
+	}
+	if encToken == "" {
+		return 0, errors.New("cloudflare api_token is required")
 	}
 
 	if rec.ID == 0 {
@@ -322,8 +394,9 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 		}
 		return res.LastInsertId()
 	}
+	// Reset last_ip on edit so changed TTL/proxied/name/zone_id triggers re-sync on next tick.
 	_, err := s.db.ExecContext(ctx, `
-		UPDATE pilot_ddns_records SET name=?, zone_id=?, api_token=?, record_type=?, proxied=?, ttl=?, probe_port=?, target_type=?, target_id=?, enabled=?
+		UPDATE pilot_ddns_records SET name=?, zone_id=?, api_token=?, record_type=?, proxied=?, ttl=?, probe_port=?, target_type=?, target_id=?, enabled=?, last_ip=''
 		WHERE id=?`,
 		rec.Name, rec.ZoneID, encToken, rec.RecordType, boolInt(rec.Proxied), rec.TTL, rec.ProbePort, rec.TargetType, rec.TargetID, boolInt(rec.Enabled), rec.ID)
 	return rec.ID, err
@@ -343,8 +416,20 @@ func (s *Store) DeleteDDNSRecord(ctx context.Context, id int64) error {
 // --- Komari Integration Config & Bindings ---
 
 func (s *Store) GetKomariConfig(ctx context.Context, includeSecret bool) (komari.Config, error) {
-	settings, err := s.getSettings(ctx)
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM settings WHERE key IN ('pilot_komari_enabled', 'pilot_komari_base_url', 'pilot_komari_api_key')`)
 	if err != nil {
+		return komari.Config{}, err
+	}
+	defer rows.Close()
+	settings := make(map[string]string, 3)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return komari.Config{}, err
+		}
+		settings[k] = v
+	}
+	if err := rows.Err(); err != nil {
 		return komari.Config{}, err
 	}
 	cfg := komari.Config{

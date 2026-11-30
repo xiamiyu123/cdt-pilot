@@ -77,7 +77,13 @@ func (c *Client) ListNodes(ctx context.Context, baseURL, apiKey string) ([]NodeI
 		Message string     `json:"message"`
 		Data    []NodeInfo `json:"data"`
 	}
-	if err := json.Unmarshal(body, &envelope); err == nil && envelope.Data != nil {
+	if err := json.Unmarshal(body, &envelope); err == nil && envelope.Status != "" {
+		if strings.EqualFold(envelope.Status, "error") {
+			return nil, fmt.Errorf("komari list nodes error: %s", envelope.Message)
+		}
+		if envelope.Data == nil {
+			return []NodeInfo{}, nil
+		}
 		return envelope.Data, nil
 	}
 	var direct []NodeInfo
@@ -110,16 +116,19 @@ func (c *Client) CalibrateTraffic(ctx context.Context, baseURL, apiKey, nodeUUID
 }
 
 // SyncTrafficLimit optionally aligns Komari's monthly outbound traffic limit with the account's CDT quota.
-func (c *Client) SyncTrafficLimit(ctx context.Context, baseURL, apiKey, nodeUUID string, limitBytes int64) error {
+func (c *Client) SyncTrafficLimit(ctx context.Context, baseURL, apiKey, nodeUUID, timezone string, limitBytes int64) error {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	nodeUUID = strings.TrimSpace(nodeUUID)
 	if baseURL == "" || nodeUUID == "" || limitBytes <= 0 {
 		return nil
 	}
+	if strings.TrimSpace(timezone) == "" {
+		timezone = "Asia/Shanghai"
+	}
 	payload := map[string]any{
 		"mode":                   "monthly",
 		"reset_day":              1,
-		"timezone":               "Asia/Shanghai",
+		"timezone":               timezone,
 		"traffic_limit":          limitBytes,
 		"traffic_limit_type":     "up",
 		"preserve_current_usage": true,
@@ -152,6 +161,13 @@ func (c *Client) postJSON(ctx context.Context, endpoint, apiKey string, payload 
 	}
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("komari API failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var env struct {
+		Status  string `json:"status"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &env) == nil && strings.EqualFold(env.Status, "error") {
+		return fmt.Errorf("komari API error: %s", env.Message)
 	}
 	return nil
 }

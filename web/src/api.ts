@@ -16,8 +16,11 @@ function cookie(name: string) {
 
 // [cdt-pilot] Resolve API prefix automatically when embedded under Komari plugin proxy.
 function apiPrefix(): string {
-  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/api/plugin/cdt-pilot')) {
-    return '/api/plugin/cdt-pilot'
+  if (typeof window !== 'undefined') {
+    const p = window.location.pathname
+    if (p === '/api/plugin/cdt-pilot' || p.startsWith('/api/plugin/cdt-pilot/')) {
+      return '/api/plugin/cdt-pilot'
+    }
   }
   return ''
 }

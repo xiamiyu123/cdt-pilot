@@ -73,11 +73,9 @@ func main() {
 	provider := aliyun.NewClient()
 	notifier := notify.New()
 	eng := engine.New(st, provider, notifier, logger, *workers)
-	pilotSvc := pilot.NewService(st, provider, logger) // [cdt-pilot]
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	eng.Start(ctx)
-	pilotSvc.Start(ctx) // [cdt-pilot]
 
 	if command == "run-once" {
 		if err = eng.RunOnce(ctx); err != nil {
@@ -100,6 +98,8 @@ func main() {
 		os.Exit(2)
 	}
 
+	pilotSvc := pilot.NewService(st, provider, logger) // [cdt-pilot]
+	pilotSvc.Start(ctx)                                // [cdt-pilot] only start background ticker in serve mode
 	api := httpapi.New(st, eng, web.FS(), logger, httpapi.BuildInfo{Version: version, Commit: commit, BuiltAt: builtAt})
 	api.SetPilotService(pilotSvc) // [cdt-pilot]
 	server := &http.Server{

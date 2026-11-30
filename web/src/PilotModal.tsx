@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { CSSProperties } from 'react'
-import { Globe2, Layers, Link2, Play, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Globe2, Layers, Link2, Play, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
 import { api } from './api'
 import type { Account } from './types'
 
@@ -68,6 +68,40 @@ interface KomariBinding {
   last_error?: string
 }
 
+const emptyPoolDraft = (): Pool => ({
+  id: 0,
+  name: '',
+  mode: 'relay',
+  enabled: true,
+  active_account_id: 0,
+  balance_interval_hours: 3,
+  balance_delta_gb: 10,
+  shift_period: 'daily',
+  stop_standby: true,
+  max_start_failures: 3,
+  probe_port: 0,
+  members: [],
+})
+
+const emptyDdnsDraft = (): DDNSRecord => ({
+  id: 0,
+  name: '',
+  zone_id: '',
+  api_token: '',
+  token_configured: false,
+  record_type: 'A',
+  proxied: false,
+  ttl: 60,
+  probe_port: 0,
+  target_type: 'pool',
+  target_id: 0,
+  enabled: true,
+})
+
+function normalizePositions(members: PoolMember[]): PoolMember[] {
+  return members.map((m, idx) => ({ ...m, position: idx }))
+}
+
 export default function PilotModal({
   accounts,
   onClose,
@@ -85,35 +119,8 @@ export default function PilotModal({
   const [bindings, setBindings] = useState<KomariBinding[]>([])
   const [busy, setBusy] = useState(false)
 
-  const [poolDraft, setPoolDraft] = useState<Pool>({
-    id: 0,
-    name: '',
-    mode: 'relay',
-    enabled: true,
-    active_account_id: 0,
-    balance_interval_hours: 3,
-    balance_delta_gb: 10,
-    shift_period: 'daily',
-    stop_standby: true,
-    max_start_failures: 3,
-    probe_port: 0,
-    members: [],
-  })
-
-  const [ddnsDraft, setDdnsDraft] = useState<DDNSRecord>({
-    id: 0,
-    name: '',
-    zone_id: '',
-    api_token: '',
-    record_type: 'A',
-    proxied: false,
-    ttl: 60,
-    probe_port: 0,
-    target_type: 'pool',
-    target_id: 0,
-    enabled: true,
-  })
-
+  const [poolDraft, setPoolDraft] = useState<Pool>(emptyPoolDraft)
+  const [ddnsDraft, setDdnsDraft] = useState<DDNSRecord>(emptyDdnsDraft)
   const [bindingDraft, setBindingDraft] = useState<KomariBinding>({
     account_id: accounts[0]?.id ?? 0,
     node_uuid: '',
@@ -152,79 +159,90 @@ export default function PilotModal({
   const togglePoolMember = (accountId: number) => {
     setPoolDraft((prev) => {
       const exists = prev.members.some((m) => m.account_id === accountId)
-      if (exists) {
-        return { ...prev, members: prev.members.filter((m) => m.account_id !== accountId) }
-      }
-      return {
-        ...prev,
-        members: [...prev.members, { account_id: accountId, position: prev.members.length, shift_value: 12 }],
-      }
+      const next = exists
+        ? prev.members.filter((m) => m.account_id !== accountId)
+        : [...prev.members, { account_id: accountId, position: prev.members.length, shift_value: prev.shift_period === 'monthly' ? 10 : 12 }]
+      return { ...prev, members: normalizePositions(next) }
     })
   }
 
-  const savePool = async () => {
-    if (!poolDraft.name.trim()) return notify('请填写流量池名称', 'error')
-    if (poolDraft.members.length === 0) return notify('请至少选择一个成员账号', 'error')
+  const moveMember = (index: number, delta: -1 | 1) => {
+    setPoolDraft((prev) => {
+      const nextIdx = index + delta
+      if (nextIdx < 0 || nextIdx >= prev.members.length) return prev
+      const copy = [...prev.members]
+      ;[copy[index], copy[nextIdx]] = [copy[nextIdx], copy[index]]
+      return { ...prev, members: normalizePositions(copy) }
+    })
+  }
+
+  const updateMemberShift = (index: number, value: number) => {
+    setPoolDraft((prev) => {
+      const copy = [...prev.members]
+      copy[index] = { ...copy[index], shift_value: Math.max(1, value || 1) }
+      return { ...prev, members: copy }
+    })
+  }
+
+  const runAction = async (fn: () => Promise<void>) => {
     setBusy(true)
     try {
-      const endpoint = poolDraft.id > 0 ? `/api/v1/pilot/pools/${poolDraft.id}` : '/api/v1/pilot/pools'
-      await api(endpoint, { method: poolDraft.id > 0 ? 'PUT' : 'POST', body: JSON.stringify(poolDraft) })
-      notify('流量池已保存', 'success')
-      setPoolDraft({ ...poolDraft, id: 0, name: '', members: [] })
-      await loadAll()
+      await fn()
     } catch (err) {
-      notify(err instanceof Error ? err.message : '保存失败', 'error')
+      notify(err instanceof Error ? err.message : '操作失败', 'error')
     } finally {
       setBusy(false)
     }
   }
 
-  const saveDDNS = async () => {
+  const savePool = () => {
+    if (!poolDraft.name.trim()) return notify('请填写流量池名称', 'error')
+    if (poolDraft.members.length === 0) return notify('请至少选择一个成员账号', 'error')
+    void runAction(async () => {
+      const endpoint = poolDraft.id > 0 ? `/api/v1/pilot/pools/${poolDraft.id}` : '/api/v1/pilot/pools'
+      const payload: Pool = {
+        ...poolDraft,
+        members: normalizePositions(poolDraft.members),
+      }
+      await api(endpoint, { method: poolDraft.id > 0 ? 'PUT' : 'POST', body: JSON.stringify(payload) })
+      notify('流量池已保存', 'success')
+      setPoolDraft(emptyPoolDraft())
+      await loadAll()
+    })
+  }
+
+  const saveDDNS = () => {
     if (!ddnsDraft.name.trim() || !ddnsDraft.zone_id.trim()) return notify('请填写域名和 Zone ID', 'error')
-    setBusy(true)
-    try {
+    if (ddnsDraft.target_id <= 0) return notify('请选择绑定目标', 'error')
+    if (ddnsDraft.id === 0 && !(ddnsDraft.api_token || '').trim()) return notify('新建 DDNS 记录必须填写 Cloudflare API Token', 'error')
+    void runAction(async () => {
       const endpoint = ddnsDraft.id > 0 ? `/api/v1/pilot/ddns/${ddnsDraft.id}` : '/api/v1/pilot/ddns'
       await api(endpoint, { method: ddnsDraft.id > 0 ? 'PUT' : 'POST', body: JSON.stringify(ddnsDraft) })
       notify('DDNS 记录已保存', 'success')
-      setDdnsDraft({ ...ddnsDraft, id: 0, name: '', api_token: '' })
+      setDdnsDraft(emptyDdnsDraft())
       await loadAll()
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '保存 DDNS 失败', 'error')
-    } finally {
-      setBusy(false)
-    }
+    })
   }
 
-  const saveKomari = async () => {
-    setBusy(true)
-    try {
+  const saveKomari = () => {
+    void runAction(async () => {
       await api('/api/v1/pilot/komari/config', { method: 'PUT', body: JSON.stringify(komariCfg) })
       notify('Komari 连接配置已保存', 'success')
       await loadAll()
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '保存失败', 'error')
-    } finally {
-      setBusy(false)
-    }
+    })
   }
 
-  const fetchKomariNodes = async () => {
-    setBusy(true)
-    try {
+  const fetchKomariNodes = () => {
+    void runAction(async () => {
       const res = await api<{ nodes: KomariNode[] }>('/api/v1/pilot/komari/nodes')
       setKomariNodes(res.nodes ?? [])
       notify(`已获取 ${res.nodes?.length ?? 0} 个 Komari 节点`, 'success')
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '拉取节点失败，请先保存 Komari 地址与 API Key', 'error')
-    } finally {
-      setBusy(false)
-    }
+    })
   }
 
-  const saveBinding = async () => {
+  const saveBinding = () => {
     if (!bindingDraft.account_id || !bindingDraft.node_uuid.trim()) return notify('请选择账号和 Komari 节点 UUID', 'error')
-    setBusy(true)
-    try {
+    void runAction(async () => {
       const matched = komariNodes.find((n) => n.uuid === bindingDraft.node_uuid)
       await api('/api/v1/pilot/komari/bindings', {
         method: 'POST',
@@ -232,11 +250,7 @@ export default function PilotModal({
       })
       notify('Komari 节点绑定已保存', 'success')
       await loadAll()
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '绑定失败', 'error')
-    } finally {
-      setBusy(false)
-    }
+    })
   }
 
   const selectStyle: CSSProperties = {
@@ -279,7 +293,12 @@ export default function PilotModal({
           {tab === 'pools' && (
             <div style={{ display: 'grid', gap: 18 }}>
               <div className="glass-card" style={{ padding: 20 }}>
-                <h3 style={{ margin: '0 0 16px' }}>{poolDraft.id ? `编辑流量池 #${poolDraft.id}` : '新建流量池'}</h3>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+                  <h3 style={{ margin: 0 }}>{poolDraft.id ? `编辑流量池 #${poolDraft.id}` : '新建流量池'}</h3>
+                  {poolDraft.id > 0 && (
+                    <button className="button button--secondary" onClick={() => setPoolDraft(emptyPoolDraft())}>取消编辑</button>
+                  )}
+                </div>
                 <div className="form-grid">
                   <div className="field">
                     <label>名称</label>
@@ -327,7 +346,7 @@ export default function PilotModal({
                 </div>
 
                 <div style={{ marginTop: 16 }}>
-                  <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>选择池成员（按选择顺序排列）：</div>
+                  <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>选择池成员（点击加入/移出，下方可调整顺序与排班时长）：</div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     {accounts.length === 0 && <span className="muted" style={{ fontSize: 12 }}>请先在「设置 → 实例」中添加阿里云账号。</span>}
                     {accounts.map((a) => {
@@ -346,6 +365,35 @@ export default function PilotModal({
                   </div>
                 </div>
 
+                {poolDraft.members.length > 0 && (
+                  <div style={{ marginTop: 14, display: 'grid', gap: 8 }}>
+                    {poolDraft.members.map((m, idx) => (
+                      <div key={m.account_id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '8px 12px', borderRadius: 10, border: '1px solid var(--line)', background: 'var(--surface)' }}>
+                        <span style={{ fontSize: 13 }}>
+                          <strong>#{idx + 1}</strong> {accountLabel(m.account_id)}
+                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          {poolDraft.mode === 'shift' && (
+                            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                              {poolDraft.shift_period === 'monthly' ? '当班天数' : '当班工时(h)'}
+                              <input
+                                type="number"
+                                min={1}
+                                max={poolDraft.shift_period === 'monthly' ? 31 : 24}
+                                value={m.shift_value}
+                                onChange={(e) => updateMemberShift(idx, Number(e.target.value))}
+                                style={{ width: 68, height: 32, padding: '0 8px', borderRadius: 8, border: '1px solid var(--line)', background: 'var(--surface-raised)', color: 'var(--ink)' }}
+                              />
+                            </label>
+                          )}
+                          <button type="button" className="icon-button" disabled={idx === 0} aria-label="上移" onClick={() => moveMember(idx, -1)}><ArrowUp size={14} /></button>
+                          <button type="button" className="icon-button" disabled={idx === poolDraft.members.length - 1} aria-label="下移" onClick={() => moveMember(idx, 1)}><ArrowDown size={14} /></button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 <div style={{ marginTop: 18, display: 'flex', gap: 18, alignItems: 'center', flexWrap: 'wrap' }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
                     <input type="checkbox" checked={poolDraft.stop_standby} onChange={(e) => setPoolDraft({ ...poolDraft, stop_standby: e.target.checked })} />
@@ -355,7 +403,7 @@ export default function PilotModal({
                     <input type="checkbox" checked={poolDraft.enabled} onChange={(e) => setPoolDraft({ ...poolDraft, enabled: e.target.checked })} />
                     启用池调度
                   </label>
-                  <button className="button button--primary" disabled={busy} onClick={() => void savePool()}>
+                  <button className="button button--primary" disabled={busy} onClick={savePool}>
                     <Plus size={15} />保存流量池
                   </button>
                 </div>
@@ -365,17 +413,35 @@ export default function PilotModal({
                 <div key={p.id} className="glass-card" style={{ padding: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                   <div>
                     <strong>{p.name}</strong> · <span className="muted">{p.mode}</span> · 当班：{p.active_account_id ? accountLabel(p.active_account_id) : '未指定'}
+                    {!p.enabled && <span className="muted" style={{ marginLeft: 8 }}>[已停用]</span>}
                     {p.global_fused && <span style={{ color: '#ef4444', marginLeft: 8 }}>[全局熔断]</span>}
                     <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                      成员：{p.members.map((m) => accountLabel(m.account_id)).join(' → ')}
+                      成员：{p.members.map((m) => p.mode === 'shift' ? `${accountLabel(m.account_id)}(${m.shift_value}${p.shift_period === 'monthly' ? '天' : 'h'})` : accountLabel(m.account_id)).join(' → ')}
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 8 }}>
-                    <button className="button button--secondary" onClick={() => void api(`/api/v1/pilot/pools/${p.id}/evaluate`, { method: 'POST' }).then(() => { notify('已触发池评估', 'success'); return loadAll() }).catch((e) => notify(e.message, 'error'))}>
+                    <button
+                      className="button button--secondary"
+                      disabled={busy}
+                      onClick={() => void runAction(async () => {
+                        const res = await api<{ message?: string }>(`/api/v1/pilot/pools/${p.id}/evaluate`, { method: 'POST' })
+                        notify(res.message || '已提交后台评估', 'info')
+                        await loadAll()
+                      })}
+                    >
                       <Play size={14} />立即评估
                     </button>
-                    <button className="button button--secondary" onClick={() => setPoolDraft(p)}>编辑</button>
-                    <button className="button button--secondary" onClick={() => void api(`/api/v1/pilot/pools/${p.id}`, { method: 'DELETE' }).then(loadAll)}>
+                    <button className="button button--secondary" disabled={busy} onClick={() => setPoolDraft({ ...p, members: normalizePositions(p.members) })}>编辑</button>
+                    <button
+                      className="button button--secondary"
+                      disabled={busy}
+                      onClick={() => void runAction(async () => {
+                        await api(`/api/v1/pilot/pools/${p.id}`, { method: 'DELETE' })
+                        notify('流量池已删除', 'success')
+                        if (poolDraft.id === p.id) setPoolDraft(emptyPoolDraft())
+                        await loadAll()
+                      })}
+                    >
                       <Trash2 size={14} />
                     </button>
                   </div>
@@ -387,7 +453,12 @@ export default function PilotModal({
           {tab === 'ddns' && (
             <div style={{ display: 'grid', gap: 18 }}>
               <div className="glass-card" style={{ padding: 20 }}>
-                <h3 style={{ margin: '0 0 16px' }}>{ddnsDraft.id ? `编辑 DDNS #${ddnsDraft.id}` : '添加 Cloudflare DDNS 记录'}</h3>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+                  <h3 style={{ margin: 0 }}>{ddnsDraft.id ? `编辑 DDNS #${ddnsDraft.id}` : '添加 Cloudflare DDNS 记录'}</h3>
+                  {ddnsDraft.id > 0 && (
+                    <button className="button button--secondary" onClick={() => setDdnsDraft(emptyDdnsDraft())}>取消编辑</button>
+                  )}
+                </div>
                 <div className="form-grid">
                   <div className="field">
                     <label>域名记录</label>
@@ -438,7 +509,11 @@ export default function PilotModal({
                     <input type="checkbox" checked={ddnsDraft.proxied} onChange={(e) => setDdnsDraft({ ...ddnsDraft, proxied: e.target.checked })} />
                     小黄云代理（代理节点建议关闭）
                   </label>
-                  <button className="button button--primary" disabled={busy} onClick={() => void saveDDNS()}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+                    <input type="checkbox" checked={ddnsDraft.enabled} onChange={(e) => setDdnsDraft({ ...ddnsDraft, enabled: e.target.checked })} />
+                    启用自动同步
+                  </label>
+                  <button className="button button--primary" disabled={busy} onClick={saveDDNS}>
                     <Save size={15} />保存记录
                   </button>
                 </div>
@@ -448,16 +523,34 @@ export default function PilotModal({
                 <div key={r.id} className="glass-card" style={{ padding: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                   <div>
                     <strong>{r.name}</strong> ({r.record_type}) → <code>{r.last_ip || '未同步'}</code>
+                    {!r.enabled && <span className="muted" style={{ marginLeft: 8 }}>[已停用]</span>}
                     <div className="muted" style={{ fontSize: 12 }}>
                       目标：{r.target_type} #{r.target_id} · TTL {r.ttl}s {r.last_error ? `· 错误: ${r.last_error}` : ''}
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 8 }}>
-                    <button className="button button--secondary" onClick={() => void api(`/api/v1/pilot/ddns/${r.id}/sync`, { method: 'POST' }).then(() => { notify('DDNS 已同步', 'success'); return loadAll() }).catch((e) => notify(e.message, 'error'))}>
+                    <button
+                      className="button button--secondary"
+                      disabled={busy}
+                      onClick={() => void runAction(async () => {
+                        await api(`/api/v1/pilot/ddns/${r.id}/sync`, { method: 'POST' })
+                        notify('DDNS 已同步', 'success')
+                        await loadAll()
+                      })}
+                    >
                       <RefreshCw size={14} />立即同步
                     </button>
-                    <button className="button button--secondary" onClick={() => setDdnsDraft({ ...r, api_token: '' })}>编辑</button>
-                    <button className="button button--secondary" onClick={() => void api(`/api/v1/pilot/ddns/${r.id}`, { method: 'DELETE' }).then(loadAll)}>
+                    <button className="button button--secondary" disabled={busy} onClick={() => setDdnsDraft({ ...r, api_token: '' })}>编辑</button>
+                    <button
+                      className="button button--secondary"
+                      disabled={busy}
+                      onClick={() => void runAction(async () => {
+                        await api(`/api/v1/pilot/ddns/${r.id}`, { method: 'DELETE' })
+                        notify('DDNS 记录已删除', 'success')
+                        if (ddnsDraft.id === r.id) setDdnsDraft(emptyDdnsDraft())
+                        await loadAll()
+                      })}
+                    >
                       <Trash2 size={14} />
                     </button>
                   </div>
@@ -485,9 +578,19 @@ export default function PilotModal({
                     <input type="checkbox" checked={komariCfg.enabled} onChange={(e) => setKomariCfg({ ...komariCfg, enabled: e.target.checked })} />
                     自动将阿里云 CDT 官方流量校准到 Komari 绑定节点
                   </label>
-                  <button className="button button--primary" disabled={busy} onClick={() => void saveKomari()}><Save size={15} />保存连接</button>
-                  <button className="button button--secondary" disabled={busy} onClick={() => void fetchKomariNodes()}><RefreshCw size={15} />拉取 Komari 节点</button>
-                  <button className="button button--secondary" disabled={busy} onClick={() => void api('/api/v1/pilot/komari/sync', { method: 'POST' }).then(() => { notify('已同步全部绑定节点', 'success'); return loadAll() }).catch((e) => notify(e.message, 'error'))}>立即校准</button>
+                  <button className="button button--primary" disabled={busy} onClick={saveKomari}><Save size={15} />保存连接</button>
+                  <button className="button button--secondary" disabled={busy} onClick={fetchKomariNodes}><RefreshCw size={15} />拉取 Komari 节点</button>
+                  <button
+                    className="button button--secondary"
+                    disabled={busy}
+                    onClick={() => void runAction(async () => {
+                      await api('/api/v1/pilot/komari/sync', { method: 'POST' })
+                      notify('已同步全部绑定节点', 'success')
+                      await loadAll()
+                    })}
+                  >
+                    立即校准
+                  </button>
                 </div>
               </div>
 
@@ -518,7 +621,7 @@ export default function PilotModal({
                     <input type="checkbox" checked={bindingDraft.sync_limit} onChange={(e) => setBindingDraft({ ...bindingDraft, sync_limit: e.target.checked })} />
                     同时同步月流量上限（如 200GB / 出站）
                   </label>
-                  <button className="button button--primary" disabled={busy} onClick={() => void saveBinding()}><Plus size={15} />绑定节点</button>
+                  <button className="button button--primary" disabled={busy} onClick={saveBinding}><Plus size={15} />绑定节点</button>
                 </div>
               </div>
 
@@ -530,7 +633,15 @@ export default function PilotModal({
                       上次校准：{(b.last_synced_gb ?? 0).toFixed(2)} GB {b.last_error ? `· 错误: ${b.last_error}` : ''}
                     </div>
                   </div>
-                  <button className="button button--secondary" onClick={() => void api(`/api/v1/pilot/komari/bindings/${b.account_id}`, { method: 'DELETE' }).then(loadAll)}>
+                  <button
+                    className="button button--secondary"
+                    disabled={busy}
+                    onClick={() => void runAction(async () => {
+                      await api(`/api/v1/pilot/komari/bindings/${b.account_id}`, { method: 'DELETE' })
+                      notify('已解绑 Komari 节点', 'success')
+                      await loadAll()
+                    })}
+                  >
                     <Trash2 size={14} />
                   </button>
                 </div>

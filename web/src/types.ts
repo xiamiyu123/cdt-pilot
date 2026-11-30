@@ -28,6 +28,7 @@ export type Config = {
   enable_schedule_notification: boolean
   shutdown_mode: 'KeepCharging' | 'StopCharging'
   threshold_action: 'stop_and_notify' | 'notify_only'
+  continuous_fuse?: boolean // [cdt-pilot]
   keep_alive: boolean
   api_interval: number
   enable_billing: boolean
@@ -104,8 +105,9 @@ export const emptyAccount = (): Account => ({
 export const defaultConfig = (): Config => ({
   traffic_threshold: 95,
   enable_schedule_notification: false,
-  shutdown_mode: 'KeepCharging',
+  shutdown_mode: 'StopCharging', // [cdt-pilot]
   threshold_action: 'stop_and_notify',
+  continuous_fuse: true, // [cdt-pilot]
   keep_alive: false,
   api_interval: 600,
   enable_billing: false,

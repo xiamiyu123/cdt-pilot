@@ -297,6 +297,9 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	}
 	now := time.Now().In(location)
 
+	// [cdt-pilot] Pooled accounts have lifecycle (schedule/handoff/keep-alive) owned by pilot.Service.
+	pooled, _ := e.store.IsAccountInEnabledPool(ctx, account.ID)
+
 	actions := make([]string, 0, 2)
 	statusChangedBySchedule := false
 	mode := account.ScheduleMode
@@ -306,12 +309,12 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			mode = "advanced"
 		}
 	}
-	dailyStartDue := account.ScheduleEnabled && mode == "simple" && dueWithin(now, account.StartTime, 10*time.Minute)
-	dailyStopDue := account.ScheduleEnabled && mode == "simple" && dueWithin(now, account.StopTime, 10*time.Minute)
+	dailyStartDue := !pooled && account.ScheduleEnabled && mode == "simple" && dueWithin(now, account.StartTime, 10*time.Minute)
+	dailyStopDue := !pooled && account.ScheduleEnabled && mode == "simple" && dueWithin(now, account.StopTime, 10*time.Minute)
 	cronStartAt, cronStartDue := scheduler.LastOccurrenceWithin(account.StartCron, now, 10*time.Minute)
 	cronStopAt, cronStopDue := scheduler.LastOccurrenceWithin(account.StopCron, now, 10*time.Minute)
-	cronStartDue = account.ScheduleEnabled && mode == "advanced" && cronStartDue
-	cronStopDue = account.ScheduleEnabled && mode == "advanced" && cronStopDue
+	cronStartDue = !pooled && account.ScheduleEnabled && mode == "advanced" && cronStartDue
+	cronStopDue = !pooled && account.ScheduleEnabled && mode == "advanced" && cronStopDue
 	scheduledAction, cronSchedule := "", false
 	var cronOccurrence time.Time
 	var cronExpression string
@@ -447,14 +450,14 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	if !overThreshold {
 		_ = e.store.DeleteActionEvent(ctx, thresholdKey)
 	}
-	if overThreshold && due {
+	if !pooled && overThreshold && due {
 		key := thresholdKey
 		recorded, recordErr := e.store.RecordActionEvent(ctx, key, account.ID, "threshold", "detected", fmt.Sprintf("%.2f%%", percentage))
 		if recordErr != nil {
 			return "", recordErr
 		}
 		if recorded {
-			if config.ThresholdAction == "stop_and_notify" && status != domain.StatusStopped && status != domain.StatusStopping {
+			if config.ThresholdAction == "stop_and_notify" && account.InstanceID != "" && status != domain.StatusStopped && status != domain.StatusStopping {
 				effectiveShutdownMode := resolveShutdownMode(account, config)
 				if err = e.provider.ControlInstance(ctx, account, secret, "stop", effectiveShutdownMode); err != nil {
 					_ = e.store.DeleteActionEvent(ctx, key)
@@ -469,8 +472,8 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			})
 			_ = e.store.AddOutbox(ctx, event, notify.EnabledChannels(config))
 			_ = e.store.AddLog(ctx, "warning", event.Summary)
-		} else if (config.ContinuousFuse == nil || *config.ContinuousFuse) && config.ThresholdAction == "stop_and_notify" && status != domain.StatusStopped && status != domain.StatusStopping {
-			// [cdt-pilot] Continuous fuse: re-stop over-threshold instance if started while still over limit.
+		} else if (config.ContinuousFuse == nil || *config.ContinuousFuse) && !statusChangedBySchedule && config.ThresholdAction == "stop_and_notify" && account.InstanceID != "" && status == domain.StatusRunning {
+			// [cdt-pilot] Continuous fuse: re-stop over-threshold running instance (guards against Starting/Unknown/empty ID).
 			effectiveShutdownMode := resolveShutdownMode(account, config)
 			if err = e.provider.ControlInstance(ctx, account, secret, "stop", effectiveShutdownMode); err != nil {
 				return "", err
@@ -483,7 +486,7 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	}
 
 	effectiveKeepAlive := resolveKeepAlive(account, config)
-	if effectiveKeepAlive && !overThreshold && !statusChangedBySchedule && status == domain.StatusStopped && (!usesSimpleSchedule(account) || inTimeRange(now.Format("15:04"), account.StartTime, account.StopTime)) {
+	if !pooled && effectiveKeepAlive && !overThreshold && !statusChangedBySchedule && status == domain.StatusStopped && (!usesSimpleSchedule(account) || inTimeRange(now.Format("15:04"), account.StartTime, account.StopTime)) {
 		key := fmt.Sprintf("keepalive:%d:%s", account.ID, now.Format("200601021504"))
 		fresh, recordErr := e.store.RecordActionEvent(ctx, key, account.ID, "keepalive", "attempting", "")
 		if recordErr != nil {

@@ -78,8 +78,46 @@ func TestPilotPluginAuthAndCRUD(t *testing.T) {
 		t.Fatalf("unexpected ddns list: %s", recList.Body.String())
 	}
 
-	// 4. Verify SAMEORIGIN frame header for Komari iframe compatibility
-	if got := recList.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
-		t.Fatalf("expected X-Frame-Options SAMEORIGIN, got %q", got)
+	// 4. Verify strict DENY frame header (Komari plugin uses full-width redirect, not iframe)
+	if got := recList.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("expected X-Frame-Options DENY, got %q", got)
+	}
+
+	// 5. Reject adding the same account to a second pool (cross-pool exclusivity)
+	reqDup := httptest.NewRequest(http.MethodPost, "/api/v1/pilot/pools",
+		strings.NewReader(`{"name":"Pool-2","mode":"relay","enabled":true,"members":[{"account_id":1,"position":0}]}`))
+	reqDup.RemoteAddr = "127.0.0.1:43210"
+	reqDup.Header.Set("X-Plugin-Token", "super-secret-loopback-token")
+	recDup := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDup, reqDup)
+	if recDup.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for duplicate account across pools, got %d %s", recDup.Code, recDup.Body.String())
+	}
+
+	// 6. Reject PUT /api/v1/pilot/pools/0
+	reqBadID := httptest.NewRequest(http.MethodPut, "/api/v1/pilot/pools/0",
+		strings.NewReader(`{"name":"Bad","mode":"relay","enabled":true,"members":[]}`))
+	reqBadID.RemoteAddr = "127.0.0.1:43210"
+	reqBadID.Header.Set("X-Plugin-Token", "super-secret-loopback-token")
+	recBadID := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBadID, reqBadID)
+	if recBadID.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for id=0, got %d", recBadID.Code)
+	}
+
+	// 7. Verify continuous_fuse=false is preserved when a subsequent SaveConfig omits it
+	falseVal := false
+	cfg, _ := st.GetConfig(t.Context())
+	cfg.ContinuousFuse = &falseVal
+	if err := st.SaveConfig(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ContinuousFuse = nil
+	if err := st.SaveConfig(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, _ := st.GetConfig(t.Context())
+	if reloaded.ContinuousFuse == nil || *reloaded.ContinuousFuse {
+		t.Fatalf("continuous_fuse=false was clobbered when omitted: %+v", reloaded.ContinuousFuse)
 	}
 }

@@ -896,11 +896,10 @@ func (s *Server) staticHandler() http.Handler {
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		// [cdt-pilot] Allow same-origin framing so Komari native Admin iframe works securely.
-		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://a.favicon.im; connect-src 'self' https://api.github.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://a.favicon.im; connect-src 'self' https://api.github.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -978,7 +977,7 @@ func applyConfigDefaults(config *domain.Config) {
 		config.TrafficThreshold = 95
 	}
 	if config.ShutdownMode == "" {
-		config.ShutdownMode = "KeepCharging"
+		config.ShutdownMode = "StopCharging" // [cdt-pilot]
 	}
 	if config.ThresholdAction == "" {
 		config.ThresholdAction = "stop_and_notify"

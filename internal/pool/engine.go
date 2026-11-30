@@ -50,12 +50,12 @@ type Pool struct {
 }
 
 type Result struct {
-	ActiveAccountID int64
-	GlobalFused     bool
-	Action          string // none | failover | balance_switch | shift_switch | keepalive_start | global_fuse | recover
-	Failures        map[int64]int
-	LastEvalHourKey string
-	Message         string
+	ActiveAccountID int64         `json:"active_account_id"`
+	GlobalFused     bool          `json:"global_fused"`
+	Action          string        `json:"action"` // none | failover | balance_switch | shift_switch | keepalive_start | global_fuse | recover
+	Failures        map[int64]int `json:"failures,omitempty"`
+	LastEvalHourKey string        `json:"last_eval_hour_key,omitempty"`
+	Message         string        `json:"message,omitempty"`
 }
 
 type Controller interface {
@@ -95,7 +95,7 @@ func NewEngine(ctrl Controller, opts ...Option) *Engine {
 	e := &Engine{
 		ctrl:            ctrl,
 		pollDelay:       5 * time.Second,
-		maxWaitAttempts: 60, // up to ~5 min by default
+		maxWaitAttempts: 60,
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -148,14 +148,14 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 		return res, nil
 	}
 
-	// 2. Recover from Global Fuse when at least one member drops below threshold (e.g., monthly reset)
+	// 2. Recover from Global Fuse only AFTER handoff succeeds (never clear GlobalFused prematurely).
 	if p.GlobalFused {
-		res.GlobalFused = false
 		candidates := e.orderedCandidates(p, members, now, 0)
 		target, err := e.handoffToAny(ctx, p, candidates, members, 0, &res)
 		if err != nil {
 			return res, err
 		}
+		res.GlobalFused = false
 		res.ActiveAccountID = target.AccountID
 		res.Action = "recover"
 		res.Message = fmt.Sprintf("recovered from global fuse to account %d", target.AccountID)
@@ -174,10 +174,11 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 		}
 		res.ActiveAccountID = target.AccountID
 		res.Action = "failover"
+		res.Message = fmt.Sprintf("initialized active account to %d", target.AccountID)
 		return res, nil
 	}
 
-	// 3. Active member over threshold -> immediate failover
+	// 3. Active member over threshold -> immediate atomic failover (Start next -> Probe -> DNS -> Stop prev)
 	if active.OverThreshold {
 		candidates := e.orderedCandidates(p, members, now, active.AccountID)
 		target, err := e.handoffToAny(ctx, p, candidates, members, active.AccountID, &res)
@@ -197,13 +198,20 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 	if active.Status == "Stopped" {
 		err := e.ctrl.StartInstance(ctx, active.AccountID)
 		if err == nil {
-			res.Failures[active.AccountID] = 0
-			res.Action = "keepalive_start"
-			res.Message = fmt.Sprintf("restarted stopped active account %d", active.AccountID)
-			if status, ip4, ip6, rErr := e.waitForReady(ctx, active.AccountID, p.ProbePort); rErr == nil && status == "Running" && ip4 != "" {
-				_ = e.ctrl.SyncDNS(ctx, p.ID, ip4, ip6)
+			status, ip4, ip6, rErr := e.waitForReady(ctx, active.AccountID, p.ProbePort)
+			if rErr == nil && status == "Running" && (ip4 != "" || ip6 != "") {
+				res.Failures[active.AccountID] = 0
+				res.Action = "keepalive_start"
+				res.Message = fmt.Sprintf("restarted stopped active account %d", active.AccountID)
+				if dnsErr := e.ctrl.SyncDNS(ctx, p.ID, ip4, ip6); dnsErr != nil {
+					return res, dnsErr
+				}
+				return res, nil
 			}
-			return res, nil
+			err = rErr
+			if err == nil {
+				err = fmt.Errorf("restarted account %d not ready (status=%s)", active.AccountID, status)
+			}
 		}
 		res.Failures[active.AccountID] = active.ConsecutiveFailures + 1
 		if res.Failures[active.AccountID] >= p.MaxStartFailures {
@@ -241,16 +249,22 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 		if now.Hour()%interval != 0 || p.LastEvalHourKey == hourKey {
 			return res, nil
 		}
-		res.LastEvalHourKey = hourKey
-		lowest := lowestTrafficMember(eligible)
-		if lowest.AccountID == active.AccountID || (active.TrafficUsed-lowest.TrafficUsed) < delta {
+		// Only consider candidates strictly satisfying (active.TrafficUsed - m.TrafficUsed) >= delta.
+		var candidates []Member
+		for _, m := range sortByTrafficExcluding(eligible, active.AccountID) {
+			if (active.TrafficUsed - m.TrafficUsed) >= delta {
+				candidates = append(candidates, m)
+			}
+		}
+		if len(candidates) == 0 {
+			res.LastEvalHourKey = hourKey
 			return res, nil
 		}
-		candidates := sortByTrafficExcluding(eligible, active.AccountID)
 		target, err := e.handoffToAny(ctx, p, candidates, members, active.AccountID, &res)
 		if err != nil {
 			return res, err
 		}
+		res.LastEvalHourKey = hourKey
 		res.ActiveAccountID = target.AccountID
 		res.Action = "balance_switch"
 		res.Message = fmt.Sprintf("balanced from %d (%.2fGB) to %d (%.2fGB)", active.AccountID, active.TrafficUsed, target.AccountID, target.TrafficUsed)
@@ -264,8 +278,8 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 		if !ok || scheduled.AccountID == active.AccountID || scheduled.OverThreshold {
 			return res, nil
 		}
-		candidates := prioritizeMember(eligible, scheduled.AccountID, active.AccountID)
-		target, err := e.handoffToAny(ctx, p, candidates, members, active.AccountID, &res)
+		// Only attempt handoff to the scheduled member to prevent ping-ponging between unscheduled standbys.
+		target, err := e.handoffToAny(ctx, p, []Member{scheduled}, members, active.AccountID, &res)
 		if err != nil {
 			return res, err
 		}
@@ -283,32 +297,41 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 
 // handoffToAny executes the strict atomic handoff sequence:
 // 1) Start target -> 2) Wait Running & IP -> 3) Optional TCP probe -> 4) Sync DNS -> 5) Stop previous/standby.
+// Cleans up started VMs on readiness failure and aborts immediately on SyncDNS errors (never storms standby VMs).
 func (e *Engine) handoffToAny(ctx context.Context, p Pool, candidates []Member, allMembers []Member, prevID int64, res *Result) (Member, error) {
 	if len(candidates) == 0 {
 		return Member{}, errors.New("no eligible failover candidate available")
 	}
 	var lastErr error
 	for _, cand := range candidates {
+		startedByUs := false
 		if cand.Status != "Running" {
 			if err := e.ctrl.StartInstance(ctx, cand.AccountID); err != nil {
 				res.Failures[cand.AccountID] = cand.ConsecutiveFailures + 1
 				lastErr = err
 				continue
 			}
+			startedByUs = true
 		}
 		status, ip4, ip6, err := e.waitForReady(ctx, cand.AccountID, p.ProbePort)
-		if err != nil || status != "Running" || ip4 == "" {
+		if err != nil || status != "Running" || (ip4 == "" && ip6 == "") {
 			res.Failures[cand.AccountID] = cand.ConsecutiveFailures + 1
+			if startedByUs && p.StopStandby {
+				_ = e.ctrl.StopInstance(ctx, cand.AccountID, effectiveShutdown(cand.ShutdownMode))
+			}
 			if err != nil {
 				lastErr = err
 			} else {
-				lastErr = fmt.Errorf("account %d not ready (status=%s ip=%s)", cand.AccountID, status, ip4)
+				lastErr = fmt.Errorf("account %d not ready (status=%s ip4=%s ip6=%s)", cand.AccountID, status, ip4, ip6)
 			}
 			continue
 		}
 		if err := e.ctrl.SyncDNS(ctx, p.ID, ip4, ip6); err != nil {
-			lastErr = err
-			continue
+			// Cloudflare/DNS failure is not a candidate VM defect — clean up and abort without booting other standbys.
+			if startedByUs && p.StopStandby {
+				_ = e.ctrl.StopInstance(ctx, cand.AccountID, effectiveShutdown(cand.ShutdownMode))
+			}
+			return Member{}, fmt.Errorf("handoff aborted: sync dns failed: %w", err)
 		}
 		res.Failures[cand.AccountID] = 0
 		if p.StopStandby {
@@ -331,9 +354,13 @@ func (e *Engine) waitForReady(ctx context.Context, accountID int64, probePort in
 	var err error
 	for attempt := 0; attempt < e.maxWaitAttempts; attempt++ {
 		status, ip4, ip6, err = e.ctrl.RefreshInstance(ctx, accountID)
-		if err == nil && status == "Running" && ip4 != "" {
+		probeIP := ip4
+		if probeIP == "" {
+			probeIP = ip6
+		}
+		if err == nil && status == "Running" && probeIP != "" {
 			if probePort > 0 {
-				if pErr := e.ctrl.ProbePort(ctx, ip4, probePort); pErr != nil {
+				if pErr := e.ctrl.ProbePort(ctx, probeIP, probePort); pErr != nil {
 					err = pErr
 				} else {
 					return status, ip4, ip6, nil
@@ -392,16 +419,6 @@ func findMember(members []Member, accountID int64) (Member, bool) {
 	return Member{}, false
 }
 
-func lowestTrafficMember(eligible []Member) Member {
-	best := eligible[0]
-	for _, m := range eligible[1:] {
-		if m.TrafficUsed < best.TrafficUsed {
-			best = m
-		}
-	}
-	return best
-}
-
 func sortByTrafficExcluding(eligible []Member, excludeID int64) []Member {
 	var out []Member
 	for _, m := range eligible {
@@ -438,7 +455,7 @@ func scheduledShiftMember(members []Member, period string, now time.Time) (Membe
 		return Member{}, false
 	}
 	if period == ShiftMonthly {
-		day := now.Day() // 1..31
+		day := now.Day()
 		acc := 0
 		for i, m := range members {
 			days := m.ShiftValue
@@ -452,7 +469,6 @@ func scheduledShiftMember(members []Member, period string, now time.Time) (Membe
 		}
 		return members[len(members)-1], true
 	}
-	// Default: daily shift by hours (0..23)
 	hour := now.Hour()
 	acc := 0
 	for i, m := range members {

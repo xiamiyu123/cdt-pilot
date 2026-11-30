@@ -48,6 +48,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [adminOpen, setAdminOpen] = useState(false)
   const [pilotOpen, setPilotOpen] = useState(false) // [cdt-pilot]
+  const [viaPlugin, setViaPlugin] = useState(false) // [cdt-pilot]
   const [historyAccount, setHistoryAccount] = useState<AccountSummary | null>(null)
 
   const notify = useCallback((message: string, tone: Toast['tone'] = 'info') => {
@@ -77,17 +78,14 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        // [cdt-pilot] Check Komari plugin zero-login session first.
-        const pilotSess = await api<{ authenticated: boolean; via_plugin: boolean }>('/api/v1/pilot/session').catch(() => null)
-        if (pilotSess?.authenticated && pilotSess?.via_plugin) {
-          await loadDashboard()
-          return
-        }
+        // [cdt-pilot] Always check init-status first so SetupWizard sets admin_password before allowing access.
         const init = await api<{ initialized: boolean }>('/api/v1/system/init-status')
         if (!init.initialized) {
           setPhase('setup')
           return
         }
+        const pilotSess = await api<{ authenticated: boolean; via_plugin: boolean }>('/api/v1/pilot/session').catch(() => null)
+        if (pilotSess?.via_plugin) setViaPlugin(true)
         try {
           await loadDashboard()
         } catch (error) {
@@ -124,7 +122,13 @@ export default function App() {
         onHistory={setHistoryAccount}
         onConfigChange={setConfig}
         notify={notify}
-        onLogout={() => setPhase('login')}
+        onLogout={() => {
+          if (viaPlugin) {
+            window.location.href = '/admin/dashboard'
+          } else {
+            setPhase('login')
+          }
+        }}
       />
       {settingsOpen && config && (
         <SettingsPanel
@@ -702,6 +706,7 @@ function GeneralSettings({ config, onChange }: { config: Config; onChange: (conf
       <div className="field field--wide"><label>停机模式</label><Segmented value={config.shutdown_mode} options={[['KeepCharging', '普通停机'], ['StopCharging', '节省停机']]} onChange={(value) => onChange({ ...config, shutdown_mode: value as Config['shutdown_mode'] })} /></div>
     </div>
     <div className="toggle-list">
+      <ToggleRow title="超限持续熔断保护" icon={<ShieldCheck />} checked={config.continuous_fuse ?? true} onChange={(checked) => onChange({ ...config, continuous_fuse: checked })} />
       <ToggleRow title="抢占式实例保活" icon={<Activity />} checked={config.keep_alive} onChange={(checked) => onChange({ ...config, keep_alive: checked })} />
       <ToggleRow title="定时任务通知" icon={<Bell />} checked={config.enable_schedule_notification} onChange={(checked) => onChange({ ...config, enable_schedule_notification: checked })} />
       <ToggleRow title="每日消费与流量日报" icon={<FileText />} checked={config.enable_daily_report} onChange={(checked) => onChange({ ...config, enable_daily_report: checked })} />

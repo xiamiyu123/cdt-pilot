@@ -205,7 +205,6 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			"enable_schedule_email":  strconv.FormatBool(config.EnableScheduleMail),
 			"shutdown_mode":          config.ShutdownMode,
 			"threshold_action":       config.ThresholdAction,
-			"continuous_fuse":        strconv.FormatBool(config.ContinuousFuse == nil || *config.ContinuousFuse), // [cdt-pilot]
 			"keep_alive":             strconv.FormatBool(config.KeepAlive),
 			"api_interval":           strconv.Itoa(config.APIInterval),
 			"enable_billing":         strconv.FormatBool(config.EnableBilling),
@@ -231,6 +230,12 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			"notify_wh_request_type": config.Notifications.Webhook.Type,
 			"notify_wh_body":         config.Notifications.Webhook.Body,
 			"notify_wh_provider":     config.Notifications.Webhook.Provider,
+		}
+		// [cdt-pilot] Preserve stored continuous_fuse if omitted; default true on initial setup.
+		if config.ContinuousFuse != nil {
+			values["continuous_fuse"] = strconv.FormatBool(*config.ContinuousFuse)
+		} else if setup {
+			values["continuous_fuse"] = "true"
 		}
 		for key, value := range values {
 			if err := putSettingTx(ctx, tx, key, value); err != nil {

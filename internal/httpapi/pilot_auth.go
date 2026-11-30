@@ -8,30 +8,33 @@ import (
 	"strings"
 )
 
-func isLoopbackRemote(remoteAddr string) bool {
+func parseRemoteIP(remoteAddr string) net.IP {
 	host := remoteAddr
 	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
 		host = h
 	}
-	ip := net.ParseIP(strings.TrimSpace(host))
+	return net.ParseIP(strings.TrimSpace(host))
+}
+
+func isLoopbackRemote(remoteAddr string) bool {
+	ip := parseRemoteIP(remoteAddr)
 	return ip != nil && ip.IsLoopback()
 }
 
+// isTrustedProxy returns true for loopback peers and, unless CDT_TRUSTED_PROXIES
+// is explicitly configured, RFC1918/private bridge peers (e.g. Docker / local Nginx).
+// Direct public internet peers are NEVER trusted for X-Forwarded-* headers.
 func isTrustedProxy(remoteAddr string) bool {
-	if isLoopbackRemote(remoteAddr) {
+	ip := parseRemoteIP(remoteAddr)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
 		return true
 	}
 	raw := strings.TrimSpace(os.Getenv("CDT_TRUSTED_PROXIES"))
 	if raw == "" {
-		return false
-	}
-	host := remoteAddr
-	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		host = h
-	}
-	ip := net.ParseIP(strings.TrimSpace(host))
-	if ip == nil {
-		return false
+		return ip.IsPrivate()
 	}
 	for _, item := range strings.Split(raw, ",") {
 		item = strings.TrimSpace(item)

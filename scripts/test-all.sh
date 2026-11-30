@@ -12,6 +12,8 @@ go test -race -count=1 \
   ./internal/httpapi/... \
   ./internal/aliyun/... \
   ./internal/security/... \
+  ./internal/notify/... \
+  ./internal/scheduler/... \
   ./internal/engine/...
 
 echo "=== [2/4] Komari Plugin JS Syntax & Runtime Contract Test ==="
@@ -29,6 +31,6 @@ echo "=== [4/4] Cross-Compile Verification (linux/arm64 + linux/amd64) ==="
 mkdir -p dist
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/cdt-pilot-linux-arm64 ./cmd/cdt-monitor
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/cdt-pilot-linux-amd64 ./cmd/cdt-monitor
-(cd komari-plugin && rm -f ../dist/cdt-pilot-komari-plugin.zip && zip -qr ../dist/cdt-pilot-komari-plugin.zip komari-plugin.json script.js panel.html)
+(cd komari-plugin && rm -f ../dist/cdt-pilot-komari-plugin.zip && zip -qr ../dist/cdt-pilot-komari-plugin.zip komari-plugin.json script.js)
 
 echo "ALL CHECKS PASSED."

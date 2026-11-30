@@ -12,6 +12,7 @@ type fakeController struct {
 	events       []string
 	startErr     map[int64]error
 	probeErr     map[string]error
+	dnsErr       error
 	statusByAcct map[int64]string
 	ipByAcct     map[int64]string
 	ipv6ByAcct   map[int64]string
@@ -55,6 +56,9 @@ func (f *fakeController) ProbePort(_ context.Context, ip string, port int) error
 
 func (f *fakeController) SyncDNS(_ context.Context, poolID int64, ipv4, ipv6 string) error {
 	f.events = append(f.events, "dns:"+ipv4)
+	if f.dnsErr != nil {
+		return f.dnsErr
+	}
 	f.dnsSynced = append(f.dnsSynced, ipv4)
 	return nil
 }
@@ -337,5 +341,128 @@ func TestHandoffSkipsFailedTargetAndFallsThroughToThird(t *testing.T) {
 	res, err := eng.Evaluate(context.Background(), p, time.Now())
 	if err != nil || res.ActiveAccountID != 3 || res.Action != "failover" {
 		t.Fatalf("expected fallthrough to acct 3, got %+v err=%v", res, err)
+	}
+}
+
+func TestHandoffStopsStartedVMOnProbeFailureAndAbortsOnDNSError(t *testing.T) {
+	// 1. Probe fails on B -> must stop B before moving to C
+	ctrl := newFakeController()
+	ctrl.statusByAcct[1] = "Running"
+	ctrl.statusByAcct[2] = "Stopped"
+	ctrl.statusByAcct[3] = "Stopped"
+	ctrl.ipByAcct[2] = "2.2.2.2"
+	ctrl.ipByAcct[3] = "3.3.3.3"
+	ctrl.probeErr["2.2.2.2"] = errors.New("connection refused")
+
+	eng := NewEngine(ctrl, WithPollDelay(time.Millisecond), WithMaxWaitAttempts(1))
+	p := Pool{
+		ID:              50,
+		Mode:            ModeRelay,
+		Enabled:         true,
+		ActiveAccountID: 1,
+		StopStandby:     true,
+		ProbePort:       443,
+		Members: []Member{
+			{AccountID: 1, Position: 0, OverThreshold: true, Status: "Running", ShutdownMode: "StopCharging"},
+			{AccountID: 2, Position: 1, OverThreshold: false, Status: "Stopped", ShutdownMode: "StopCharging"},
+			{AccountID: 3, Position: 2, OverThreshold: false, Status: "Stopped", ShutdownMode: "StopCharging"},
+		},
+	}
+	res, err := eng.Evaluate(context.Background(), p, time.Now())
+	if err != nil || res.ActiveAccountID != 3 {
+		t.Fatalf("expected fallthrough to 3, got %+v err=%v", res, err)
+	}
+	if ctrl.statusByAcct[2] != "Stopped" {
+		t.Fatalf("expected failed candidate 2 to be stopped, got %s", ctrl.statusByAcct[2])
+	}
+
+	// 2. Cloudflare SyncDNS error -> must stop B and abort WITHOUT starting C!
+	ctrl2 := newFakeController()
+	ctrl2.statusByAcct[1] = "Running"
+	ctrl2.statusByAcct[2] = "Stopped"
+	ctrl2.statusByAcct[3] = "Stopped"
+	ctrl2.ipByAcct[2] = "2.2.2.2"
+	ctrl2.ipByAcct[3] = "3.3.3.3"
+	ctrl2.dnsErr = errors.New("cloudflare 500")
+
+	eng2 := NewEngine(ctrl2, WithPollDelay(time.Millisecond), WithMaxWaitAttempts(1))
+	p.ProbePort = 0
+	_, err2 := eng2.Evaluate(context.Background(), p, time.Now())
+	if err2 == nil {
+		t.Fatal("expected DNS error to abort handoff")
+	}
+	if ctrl2.statusByAcct[2] != "Stopped" || ctrl2.statusByAcct[3] != "Stopped" {
+		t.Fatalf("DNS error must clean up B and never boot C: statuses=%v", ctrl2.statusByAcct)
+	}
+}
+
+func TestGlobalFuseNotClearedWhenRecoveryFails(t *testing.T) {
+	ctrl := newFakeController()
+	ctrl.startErr[1] = errors.New("NoStock")
+	ctrl.statusByAcct[1] = "Stopped"
+
+	eng := NewEngine(ctrl, WithPollDelay(time.Millisecond), WithMaxWaitAttempts(1))
+	p := Pool{
+		ID:          60,
+		Mode:        ModeRelay,
+		Enabled:     true,
+		GlobalFused: true,
+		Members:     []Member{{AccountID: 1, Position: 0, OverThreshold: false, Status: "Stopped"}},
+	}
+	res, err := eng.Evaluate(context.Background(), p, time.Now())
+	if err == nil {
+		t.Fatal("expected recovery failure error")
+	}
+	if !res.GlobalFused {
+		t.Fatal("GlobalFused must stay true when recovery handoff fails")
+	}
+}
+
+func TestBalanceRespectsDeltaFilterAndShiftDoesNotPingPong(t *testing.T) {
+	// Balance: A=50, B=30 (delta 20 >= 10, fails start), C=48 (delta 2 < 10) -> must NOT switch to C!
+	ctrl := newFakeController()
+	ctrl.statusByAcct[1] = "Running"
+	ctrl.statusByAcct[2] = "Stopped"
+	ctrl.statusByAcct[3] = "Stopped"
+	ctrl.startErr[2] = errors.New("NoStock")
+	ctrl.ipByAcct[3] = "3.3.3.3"
+
+	eng := NewEngine(ctrl, WithPollDelay(time.Millisecond), WithMaxWaitAttempts(1))
+	bal := Pool{
+		ID:                   70,
+		Mode:                 ModeBalance,
+		Enabled:              true,
+		ActiveAccountID:      1,
+		BalanceIntervalHours: 3,
+		BalanceDeltaGB:       10,
+		StopStandby:          true,
+		Members: []Member{
+			{AccountID: 1, Position: 0, TrafficUsed: 50, Status: "Running"},
+			{AccountID: 2, Position: 1, TrafficUsed: 30, Status: "Stopped"},
+			{AccountID: 3, Position: 2, TrafficUsed: 48, Status: "Stopped"},
+		},
+	}
+	resBal, err := eng.Evaluate(context.Background(), bal, time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC))
+	if err == nil || resBal.ActiveAccountID != 1 {
+		t.Fatalf("Balance must NOT switch to acct 3 with delta 2 < 10: res=%+v err=%v", resBal, err)
+	}
+
+	// Shift: A=active, B=scheduled (fails start), C=unscheduled -> must stay on A, NOT ping-pong to C!
+	shift := Pool{
+		ID:              71,
+		Mode:            ModeShift,
+		ShiftPeriod:     ShiftDaily,
+		Enabled:         true,
+		ActiveAccountID: 1,
+		StopStandby:     true,
+		Members: []Member{
+			{AccountID: 1, Position: 0, ShiftValue: 8, Status: "Running"},
+			{AccountID: 2, Position: 1, ShiftValue: 8, Status: "Stopped"},
+			{AccountID: 3, Position: 2, ShiftValue: 8, Status: "Stopped"},
+		},
+	}
+	resShift, errShift := eng.Evaluate(context.Background(), shift, time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC))
+	if errShift == nil || resShift.ActiveAccountID != 1 {
+		t.Fatalf("Shift must stay on active 1 when scheduled 2 fails, not ping-pong to 3: res=%+v err=%v", resShift, errShift)
 	}
 }
