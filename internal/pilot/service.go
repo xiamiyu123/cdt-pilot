@@ -29,20 +29,22 @@ type Service struct {
 	logger     *slog.Logger
 	ownerID    string
 
-	lockMu    sync.Mutex
-	poolLocks map[int64]*sync.Mutex
+	lockMu      sync.Mutex
+	poolLocks   map[int64]*sync.Mutex
+	poolCancels map[int64]context.CancelFunc
 }
 
 func NewService(st *store.Store, ali *aliyun.Client, logger *slog.Logger) *Service {
 	host, _ := os.Hostname()
 	s := &Service{
-		store:      st,
-		aliyun:     ali,
-		ddnsClient: ddns.NewCloudflareClient(),
-		komari:     komari.NewClient(),
-		logger:     logger,
-		ownerID:    fmt.Sprintf("pilot-%s-%d", host, os.Getpid()),
-		poolLocks:  make(map[int64]*sync.Mutex),
+		store:       st,
+		aliyun:      ali,
+		ddnsClient:  ddns.NewCloudflareClient(),
+		komari:      komari.NewClient(),
+		logger:      logger,
+		ownerID:     fmt.Sprintf("pilot-%s-%d", host, os.Getpid()),
+		poolLocks:   make(map[int64]*sync.Mutex),
+		poolCancels: make(map[int64]context.CancelFunc),
 	}
 	s.poolEngine = pool.NewEngine(s)
 	return s
@@ -57,6 +59,16 @@ func (s *Service) lockForPool(poolID int64) *sync.Mutex {
 		s.poolLocks[poolID] = m
 	}
 	return m
+}
+
+// CancelPool cancels any in-flight evaluation for poolID (e.g., when disabled or deleted).
+func (s *Service) CancelPool(poolID int64) {
+	s.lockMu.Lock()
+	cancel, ok := s.poolCancels[poolID]
+	s.lockMu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+	}
 }
 
 func (s *Service) Start(ctx context.Context) {
@@ -99,7 +111,8 @@ func (s *Service) EvaluateAllPools(ctx context.Context) error {
 		if !p.Enabled {
 			continue
 		}
-		poolCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		// Reserve ample budget for multiple candidates (90s/candidate) + cleanup + persistence.
+		poolCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		if _, err := s.EvaluatePool(poolCtx, p.ID); err != nil {
 			s.logger.Warn("evaluate pool failed", "pool_id", p.ID, "pool", p.Name, "error", err)
 		}
@@ -125,7 +138,18 @@ func (s *Service) EvaluatePool(ctx context.Context, poolID int64) (pool.Result, 
 	mu.Lock()
 	defer mu.Unlock()
 
-	cfg, err := s.store.GetConfig(ctx)
+	evalCtx, evalCancel := context.WithCancel(ctx)
+	s.lockMu.Lock()
+	s.poolCancels[poolID] = evalCancel
+	s.lockMu.Unlock()
+	defer func() {
+		evalCancel()
+		s.lockMu.Lock()
+		delete(s.poolCancels, poolID)
+		s.lockMu.Unlock()
+	}()
+
+	cfg, err := s.store.GetConfig(evalCtx)
 	if err != nil {
 		return pool.Result{}, err
 	}
@@ -133,7 +157,7 @@ func (s *Service) EvaluatePool(ctx context.Context, poolID int64) (pool.Result, 
 	if locErr != nil {
 		loc = time.FixedZone("CST", 8*3600)
 	}
-	pools, err := s.store.ListPools(ctx)
+	pools, err := s.store.ListPools(evalCtx)
 	if err != nil {
 		return pool.Result{}, err
 	}
@@ -147,19 +171,23 @@ func (s *Service) EvaluatePool(ctx context.Context, poolID int64) (pool.Result, 
 	if target == nil {
 		return pool.Result{}, fmt.Errorf("pool %d not found", poolID)
 	}
+	if !target.Enabled {
+		return pool.Result{ActiveAccountID: target.ActiveAccountID, Action: "none"}, nil
+	}
 
 	acctMap := make(map[int64]domain.Account, len(cfg.Accounts))
 	for _, a := range cfg.Accounts {
 		acctMap[a.ID] = a
 	}
 
-	// Filter out soft-deleted accounts so ghost members never block Global Fuse or corrupt Balance mode.
+	// Filter out soft-deleted accounts; require UpdatedAt != 0 so unpolled accounts are never treated as 0 GB.
 	liveMembers := make([]pool.Member, 0, len(target.Members))
 	for _, m := range target.Members {
 		a, ok := acctMap[m.AccountID]
 		if !ok {
 			continue
 		}
+		m.TrafficKnown = !a.UpdatedAt.IsZero()
 		m.TrafficUsed = a.TrafficUsed
 		m.MaxTraffic = a.MaxTraffic
 		m.Status = a.InstanceStatus
@@ -169,34 +197,41 @@ func (s *Service) EvaluatePool(ctx context.Context, poolID int64) (pool.Result, 
 		if m.ShutdownMode == "" {
 			m.ShutdownMode = cfg.ShutdownMode
 		}
-		if a.MaxTraffic > 0 && (a.TrafficUsed/a.MaxTraffic)*100 >= float64(cfg.TrafficThreshold) {
+		if m.TrafficKnown && a.MaxTraffic > 0 && (a.TrafficUsed/a.MaxTraffic)*100 >= float64(cfg.TrafficThreshold) {
 			m.OverThreshold = true
 		}
 		liveMembers = append(liveMembers, m)
 	}
 	target.Members = liveMembers
 
-	// Inherit TCP probe port from bound DDNS records if pool.ProbePort is unset so waitForReady retries it.
-	if target.ProbePort == 0 {
-		if recs, rErr := s.store.ListDDNSRecords(ctx, false); rErr == nil {
-			for _, rec := range recs {
-				if rec.Enabled && rec.TargetType == "pool" && rec.TargetID == target.ID && rec.ProbePort > 0 {
-					target.ProbePort = rec.ProbePort
-					break
-				}
+	// Inspect bound enabled DDNS records to determine required address families (A/AAAA) & inherited ProbePort.
+	if recs, rErr := s.store.ListDDNSRecords(evalCtx, false); rErr == nil {
+		for _, rec := range recs {
+			if !rec.Enabled || rec.TargetType != "pool" || rec.TargetID != target.ID {
+				continue
+			}
+			if rec.RecordType == "A" {
+				target.RequiredIPv4 = true
+			} else if rec.RecordType == "AAAA" {
+				target.RequiredIPv6 = true
+			}
+			if target.ProbePort == 0 && rec.ProbePort > 0 {
+				target.ProbePort = rec.ProbePort
 			}
 		}
 	}
 
 	prevActive := target.ActiveAccountID
-	res, err := s.poolEngine.Evaluate(ctx, *target, time.Now().In(loc))
+	res, err := s.poolEngine.Evaluate(evalCtx, *target, time.Now().In(loc))
 	switched := res.ActiveAccountID != prevActive && res.ActiveAccountID != 0
-	if saveErr := s.store.UpdatePoolRuntime(ctx, target.ID, res, switched); saveErr != nil {
+	// Persist outcome using a bounded fresh context so an expired evalCtx never loses failure counts or state.
+	saveCtx, saveCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer saveCancel()
+	if saveErr := s.store.UpdatePoolRuntime(saveCtx, target.ID, res, switched); saveErr != nil {
 		s.logger.Warn("save pool runtime failed", "pool_id", target.ID, "error", saveErr)
 	}
 	if res.Message != "" {
-		// Use "info" so entries appear in the UI Action Logs tab (which filters info/warning/error/audit).
-		_ = s.store.AddLog(ctx, "info", fmt.Sprintf("[Pool:%s] %s", target.Name, res.Message))
+		_ = s.store.AddLog(saveCtx, "info", fmt.Sprintf("[Pool:%s] %s", target.Name, res.Message))
 	}
 	return res, err
 }
@@ -216,12 +251,15 @@ func (s *Service) SyncDDNSRecord(ctx context.Context, recordID int64) error {
 	if rec == nil {
 		return fmt.Errorf("ddns record %d not found", recordID)
 	}
-	ip4, ip6, err := s.resolveTargetIPs(ctx, rec.TargetType, rec.TargetID)
+	ip4, ip6, _, probePort, err := s.resolveTarget(ctx, rec.TargetType, rec.TargetID, rec.ProbePort)
 	if err != nil {
 		_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
 		return err
 	}
-	return s.applyDDNSRecord(ctx, *rec, ip4, ip6, true)
+	rCopy := *rec
+	rCopy.ProbePort = probePort
+	_, err = s.applyDDNSRecord(ctx, rCopy, ip4, ip6, true)
+	return err
 }
 
 func (s *Service) SyncStandaloneDDNS(ctx context.Context) error {
@@ -233,8 +271,12 @@ func (s *Service) SyncStandaloneDDNS(ctx context.Context) error {
 		if !rec.Enabled {
 			continue
 		}
-		ip4, ip6, err := s.resolveTargetIPs(ctx, rec.TargetType, rec.TargetID)
+		ip4, ip6, status, probePort, err := s.resolveTarget(ctx, rec.TargetType, rec.TargetID, rec.ProbePort)
 		if err != nil {
+			continue
+		}
+		// Never publish IP of a non-running pool active instance during periodic sync.
+		if rec.TargetType == "pool" && status != domain.StatusRunning {
 			continue
 		}
 		targetIP := ip4
@@ -244,48 +286,57 @@ func (s *Service) SyncStandaloneDDNS(ctx context.Context) error {
 		if targetIP == "" || targetIP == rec.LastIP {
 			continue
 		}
-		_ = s.applyDDNSRecord(ctx, rec, ip4, ip6, false)
+		rCopy := rec
+		rCopy.ProbePort = probePort
+		_, _ = s.applyDDNSRecord(ctx, rCopy, ip4, ip6, false)
 	}
 	return nil
 }
 
-func (s *Service) resolveTargetIPs(ctx context.Context, targetType string, targetID int64) (string, string, error) {
+func (s *Service) resolveTarget(ctx context.Context, targetType string, targetID int64, recProbePort int) (ip4, ip6, status string, effectiveProbePort int, err error) {
+	effectiveProbePort = recProbePort
 	var acctID int64
 	if targetType == "pool" {
-		pools, err := s.store.ListPools(ctx)
-		if err != nil {
-			return "", "", err
+		pools, pErr := s.store.ListPools(ctx)
+		if pErr != nil {
+			return "", "", "", effectiveProbePort, pErr
 		}
 		found := false
 		for _, p := range pools {
 			if p.ID == targetID {
+				if !p.Enabled {
+					return "", "", "", effectiveProbePort, fmt.Errorf("pool #%d is disabled", targetID)
+				}
 				acctID = p.ActiveAccountID
+				if effectiveProbePort == 0 && p.ProbePort > 0 {
+					effectiveProbePort = p.ProbePort
+				}
 				found = true
 				break
 			}
 		}
 		if !found {
-			return "", "", fmt.Errorf("pool #%d not found", targetID)
+			return "", "", "", effectiveProbePort, fmt.Errorf("pool #%d not found", targetID)
 		}
 	} else {
 		acctID = targetID
 	}
 	if acctID <= 0 {
-		return "", "", fmt.Errorf("no active account for %s #%d", targetType, targetID)
+		return "", "", "", effectiveProbePort, fmt.Errorf("no active account for %s #%d", targetType, targetID)
 	}
-	accts, err := s.store.ListAccounts(ctx)
-	if err != nil {
-		return "", "", err
+	accts, aErr := s.store.ListAccounts(ctx)
+	if aErr != nil {
+		return "", "", "", effectiveProbePort, aErr
 	}
 	for _, a := range accts {
 		if a.ID == acctID {
-			return a.PublicIP, a.PublicIPv6, nil
+			return a.PublicIP, a.PublicIPv6, a.InstanceStatus, effectiveProbePort, nil
 		}
 	}
-	return "", "", fmt.Errorf("account #%d not found", acctID)
+	return "", "", "", effectiveProbePort, fmt.Errorf("account #%d not found", acctID)
 }
 
-func (s *Service) applyDDNSRecord(ctx context.Context, rec ddns.RecordConfig, ip4, ip6 string, requireIP bool) error {
+func (s *Service) applyDDNSRecord(ctx context.Context, rec ddns.RecordConfig, ip4, ip6 string, requireIP bool) (bool, error) {
 	targetIP := ip4
 	if rec.RecordType == "AAAA" {
 		targetIP = ip6
@@ -294,26 +345,26 @@ func (s *Service) applyDDNSRecord(ctx context.Context, rec ddns.RecordConfig, ip
 		if requireIP {
 			err := fmt.Errorf("target has no %s public IP yet", rec.RecordType)
 			_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
-			return err
+			return false, err
 		}
-		return nil
+		return false, nil
 	}
 	if rec.ProbePort > 0 {
 		if err := ddns.ProbeTCP(ctx, targetIP, rec.ProbePort, 5*time.Second); err != nil {
 			_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, "TCP probe failed: "+err.Error())
-			return err
+			return false, err
 		}
 	}
 	changed, err := s.ddnsClient.SyncRecord(ctx, rec.APIToken, rec.ZoneID, rec.Name, rec.RecordType, targetIP, rec.TTL, rec.Proxied)
 	if err != nil {
 		_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
-		return err
+		return false, err
 	}
 	_ = s.store.UpdateDDNSStatus(ctx, rec.ID, targetIP, "")
 	if changed {
 		_ = s.store.AddLog(ctx, "info", fmt.Sprintf("[DDNS] %s (%s) -> %s", rec.Name, rec.RecordType, targetIP))
 	}
-	return nil
+	return changed, nil
 }
 
 func (s *Service) SyncKomariBindings(ctx context.Context, force bool) error {
@@ -343,11 +394,7 @@ func (s *Service) SyncKomariBindings(ctx context.Context, force bool) error {
 			continue
 		}
 		a, ok := acctMap[b.AccountID]
-		if !ok {
-			continue
-		}
-		// Never overwrite Komari's traffic to 0 GB before the account has completed its first Aliyun poll.
-		if a.UpdatedAt.IsZero() {
+		if !ok || a.UpdatedAt.IsZero() {
 			continue
 		}
 		if !force && !b.LastSyncAt.IsZero() && math.Abs(a.TrafficUsed-b.LastSyncedGB) < 0.001 && b.LastError == "" {
@@ -428,9 +475,14 @@ func (s *Service) RefreshInstance(ctx context.Context, accountID int64) (string,
 	}
 	info, err := s.aliyun.GetInstanceDetails(ctx, acct, secret)
 	if err != nil {
+		// If Aliyun confirms the spot instance no longer exists, mark Absent so pool triggers failover.
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "invalidinstanceid.notfound") {
+			_ = s.store.UpdateInstanceStateOnly(ctx, accountID, pool.StatusAbsent, "", "", false)
+			return pool.StatusAbsent, "", "", nil
+		}
 		return "", "", "", err
 	}
-	// Preserve existing IPv6 on transient ENI error, and never touch accounts.updated_at / traffic_used.
 	ipv6 := info.PublicIPv6
 	updateIPv6 := info.IPv6Error == nil
 	if !updateIPv6 {
@@ -445,18 +497,56 @@ func (s *Service) ProbePort(ctx context.Context, ip string, port int) error {
 }
 
 func (s *Service) SyncDNS(ctx context.Context, poolID int64, ipv4, ipv6 string) error {
+	// Re-verify pool is still enabled right before writing DNS (guards against concurrent disable/delete).
+	pools, err := s.store.ListPools(ctx)
+	if err != nil {
+		return err
+	}
+	enabled := false
+	for _, p := range pools {
+		if p.ID == poolID && p.Enabled {
+			enabled = true
+			break
+		}
+	}
+	if !enabled {
+		return fmt.Errorf("pool #%d was disabled or deleted before DNS cutover", poolID)
+	}
+
 	records, err := s.store.ListDDNSRecords(ctx, true)
 	if err != nil {
 		return err
 	}
-	var firstErr error
+
+	var matched []ddns.RecordConfig
 	for _, rec := range records {
 		if !rec.Enabled || rec.TargetType != "pool" || rec.TargetID != poolID {
 			continue
 		}
-		if err := s.applyDDNSRecord(ctx, rec, ipv4, ipv6, false); err != nil && firstErr == nil {
-			firstErr = err
+		// Pre-validate every required address family BEFORE writing any record.
+		if rec.RecordType == "A" && strings.TrimSpace(ipv4) == "" {
+			return fmt.Errorf("replacement lacks IPv4 required by DDNS record %s", rec.Name)
 		}
+		if rec.RecordType == "AAAA" && strings.TrimSpace(ipv6) == "" {
+			return fmt.Errorf("replacement lacks IPv6 required by DDNS record %s", rec.Name)
+		}
+		matched = append(matched, rec)
+	}
+
+	var succeeded int
+	var firstErr error
+	for _, rec := range matched {
+		_, rErr := s.applyDDNSRecord(ctx, rec, ipv4, ipv6, true)
+		if rErr != nil {
+			if firstErr == nil {
+				firstErr = rErr
+			}
+			continue
+		}
+		succeeded++
+	}
+	if firstErr != nil && succeeded > 0 {
+		return &pool.PartialDNSError{Err: firstErr}
 	}
 	return firstErr
 }

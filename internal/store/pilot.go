@@ -233,16 +233,39 @@ func (s *Store) SavePool(ctx context.Context, p pool.Pool) (int64, error) {
 				return err
 			}
 		} else {
+			// Preserve scheduler-owned active_account_id & consecutive_failures so UI edits never roll back live rotation state.
+			var existingActive int64
+			_ = tx.QueryRowContext(ctx, `SELECT active_account_id FROM pilot_pools WHERE id=?`, id).Scan(&existingActive)
+			if existingActive > 0 && !seen[existingActive] {
+				existingActive = 0
+			}
+			prevFails := make(map[int64]int)
+			if fRows, fErr := tx.QueryContext(ctx, `SELECT account_id, consecutive_failures FROM pilot_pool_members WHERE pool_id=?`, id); fErr == nil {
+				for fRows.Next() {
+					var aid int64
+					var fails int
+					if fRows.Scan(&aid, &fails) == nil {
+						prevFails[aid] = fails
+					}
+				}
+				fRows.Close()
+			}
+
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE pilot_pools SET name=?, mode=?, enabled=?, active_account_id=?, balance_interval_hours=?,
 				       balance_delta_gb=?, shift_period=?, stop_standby=?, max_start_failures=?, probe_port=?
 				WHERE id=?`,
-				p.Name, p.Mode, boolInt(p.Enabled), p.ActiveAccountID, p.BalanceIntervalHours,
+				p.Name, p.Mode, boolInt(p.Enabled), existingActive, p.BalanceIntervalHours,
 				p.BalanceDeltaGB, p.ShiftPeriod, boolInt(p.StopStandby), p.MaxStartFailures, p.ProbePort, id); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM pilot_pool_members WHERE pool_id=?`, id); err != nil {
 				return err
+			}
+			for idx := range p.Members {
+				if f, ok := prevFails[p.Members[idx].AccountID]; ok {
+					p.Members[idx].ConsecutiveFailures = f
+				}
 			}
 		}
 
@@ -501,11 +524,12 @@ func (s *Store) SaveKomariBinding(ctx context.Context, b komari.Binding) error {
 	if b.AccountID <= 0 || strings.TrimSpace(b.NodeUUID) == "" {
 		return errors.New("account_id and node_uuid are required")
 	}
+	// Reset last_sync_at/last_error on update so changed node_uuid or sync_limit immediately re-syncs.
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO pilot_komari_bindings(account_id, node_uuid, node_name, sync_limit, enabled)
 		VALUES(?,?,?,?,?)
 		ON CONFLICT(account_id) DO UPDATE SET node_uuid=excluded.node_uuid, node_name=excluded.node_name,
-		  sync_limit=excluded.sync_limit, enabled=excluded.enabled`,
+		  sync_limit=excluded.sync_limit, enabled=excluded.enabled, last_sync_at=0, last_error=''`,
 		b.AccountID, strings.TrimSpace(b.NodeUUID), strings.TrimSpace(b.NodeName), boolInt(b.SyncLimit), boolInt(b.Enabled))
 	return err
 }

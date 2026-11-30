@@ -98,6 +98,16 @@ const emptyDdnsDraft = (): DDNSRecord => ({
   enabled: true,
 })
 
+function distributeDailyHours(members: PoolMember[]): PoolMember[] {
+  if (members.length === 0) return members
+  const base = Math.max(1, Math.floor(24 / members.length))
+  return members.map((m, idx) => ({
+    ...m,
+    position: idx,
+    shift_value: idx === members.length - 1 ? Math.max(1, 24 - base * (members.length - 1)) : base,
+  }))
+}
+
 function normalizePositions(members: PoolMember[]): PoolMember[] {
   return members.map((m, idx) => ({ ...m, position: idx }))
 }
@@ -162,6 +172,9 @@ export default function PilotModal({
       const next = exists
         ? prev.members.filter((m) => m.account_id !== accountId)
         : [...prev.members, { account_id: accountId, position: prev.members.length, shift_value: prev.shift_period === 'monthly' ? 10 : 12 }]
+      if (prev.mode === 'shift' && prev.shift_period === 'daily') {
+        return { ...prev, members: distributeDailyHours(next) }
+      }
       return { ...prev, members: normalizePositions(next) }
     })
   }
@@ -198,6 +211,12 @@ export default function PilotModal({
   const savePool = () => {
     if (!poolDraft.name.trim()) return notify('请填写流量池名称', 'error')
     if (poolDraft.members.length === 0) return notify('请至少选择一个成员账号', 'error')
+    if (poolDraft.mode === 'shift' && poolDraft.shift_period === 'daily' && poolDraft.members.length > 1) {
+      const priorSum = poolDraft.members.slice(0, -1).reduce((acc, m) => acc + Math.max(1, m.shift_value || 1), 0)
+      if (priorSum >= 24) {
+        return notify('日换班前序成员工时之和已 ≥ 24 小时，后续成员将永远无法轮到，请调小工时', 'error')
+      }
+    }
     void runAction(async () => {
       const endpoint = poolDraft.id > 0 ? `/api/v1/pilot/pools/${poolDraft.id}` : '/api/v1/pilot/pools'
       const payload: Pool = {

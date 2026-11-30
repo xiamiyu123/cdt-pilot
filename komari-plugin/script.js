@@ -42,6 +42,13 @@ function proxyToPilot(req, res) {
 
   getPluginConfig()
     .then(({ backendUrl, pluginToken }) => {
+      if (!pluginToken) {
+        sendJSON(res, 503, {
+          status: "error",
+          message: "CDT-Pilot pluginToken is not configured. Please set pluginToken in Komari Plugin settings to match CDT_PLUGIN_TOKEN.",
+        });
+        return;
+      }
       let targetPath = rawPath.replace(/^\/api\/plugin\/cdt-pilot/, "") || "/";
       if (!targetPath.startsWith("/")) {
         targetPath = "/" + targetPath;

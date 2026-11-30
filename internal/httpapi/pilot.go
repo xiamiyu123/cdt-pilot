@@ -80,6 +80,9 @@ func (s *Server) pilotSavePool(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "save_pool_failed", err.Error())
 		return
 	}
+	if s.pilot != nil && !req.Enabled && id > 0 {
+		s.pilot.CancelPool(id)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": id})
 }
 
@@ -87,6 +90,9 @@ func (s *Server) pilotDeletePool(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt64(w, r, "id")
 	if !ok {
 		return
+	}
+	if s.pilot != nil {
+		s.pilot.CancelPool(id)
 	}
 	if err := s.store.DeletePool(r.Context(), id); err != nil {
 		writeError(w, http.StatusInternalServerError, "delete_pool_failed", err.Error())

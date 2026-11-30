@@ -159,6 +159,9 @@ func (c *Client) postJSON(ctx context.Context, endpoint, apiKey string, payload 
 	if err != nil {
 		return err
 	}
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("komari endpoint %s returned 404 (requires Komari traffic-ledger Snapshot/v1.7+; Komari 1.6.2 does not expose /traffic/calibrate)", endpoint)
+	}
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("komari API failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}

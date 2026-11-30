@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -134,5 +135,25 @@ func TestCtlFullWorkflowAgainstRealServer(t *testing.T) {
 	acctAfter := run("account", "list")
 	if strings.Contains(acctAfter, "SG-2") || !strings.Contains(acctAfter, "HK-1") {
 		t.Fatalf("account delete failed:\n%s", acctAfter)
+	}
+
+	// 8. Verify explicit --api-key does NOT leak implicit local CDT_PLUGIN_TOKEN
+	var gotPluginToken, gotAuth string
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPluginToken = r.Header.Get("X-Plugin-Token")
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"accounts":[]}`))
+	}))
+	defer remoteSrv.Close()
+	var buf bytes.Buffer
+	if err := ctl.Run(context.Background(), []string{"--url", remoteSrv.URL, "--api-key", "cdt_explicit_key", "--env-file", envFile, "status"}, ctl.Options{
+		HTTPClient: remoteSrv.Client(),
+		Stdout:     &buf,
+		Stderr:     &buf,
+	}); err != nil {
+		t.Fatalf("explicit api-key call failed: %v", err)
+	}
+	if gotPluginToken != "" || gotAuth != "Bearer cdt_explicit_key" {
+		t.Fatalf("implicit plugin token leaked! gotPluginToken=%q gotAuth=%q", gotPluginToken, gotAuth)
 	}
 }

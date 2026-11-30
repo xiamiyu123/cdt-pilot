@@ -107,8 +107,8 @@ func TestRelayAtomicHandoffOnThreshold(t *testing.T) {
 		MaxStartFailures: 3,
 		ProbePort:        443,
 		Members: []Member{
-			{AccountID: 1, Position: 0, OverThreshold: true, TrafficUsed: 192, MaxTraffic: 200, Status: "Running", PublicIP: "1.1.1.1", ShutdownMode: "StopCharging"},
-			{AccountID: 2, Position: 1, OverThreshold: false, TrafficUsed: 10, MaxTraffic: 200, Status: "Stopped", PublicIP: "2.2.2.2", ShutdownMode: "StopCharging"},
+			{AccountID: 1, Position: 0, TrafficKnown: true, OverThreshold: true, TrafficUsed: 192, MaxTraffic: 200, Status: "Running", PublicIP: "1.1.1.1", ShutdownMode: "StopCharging"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, OverThreshold: false, TrafficUsed: 10, MaxTraffic: 200, Status: "Stopped", PublicIP: "2.2.2.2", ShutdownMode: "StopCharging"},
 		},
 	}
 
@@ -119,7 +119,6 @@ func TestRelayAtomicHandoffOnThreshold(t *testing.T) {
 	if res.ActiveAccountID != 2 || res.Action != "failover" {
 		t.Fatalf("unexpected result: %+v", res)
 	}
-	// Exact atomic order: start B -> probe B:443 -> sync DNS -> stop A
 	want := []string{"start:2", "probe:2.2.2.2:443", "dns:2.2.2.2", "stop:1:StopCharging"}
 	if !reflect.DeepEqual(ctrl.events, want) {
 		t.Fatalf("atomic order mismatch:\ngot:  %v\nwant: %v", ctrl.events, want)
@@ -139,8 +138,8 @@ func TestRelayStaysPutWhenHealthy(t *testing.T) {
 		ActiveAccountID: 1,
 		StopStandby:     true,
 		Members: []Member{
-			{AccountID: 1, Position: 0, OverThreshold: false, TrafficUsed: 120, MaxTraffic: 200, Status: "Running", PublicIP: "1.1.1.1"},
-			{AccountID: 2, Position: 1, OverThreshold: false, TrafficUsed: 0, MaxTraffic: 200, Status: "Stopped"},
+			{AccountID: 1, Position: 0, TrafficKnown: true, OverThreshold: false, TrafficUsed: 120, MaxTraffic: 200, Status: "Running", PublicIP: "1.1.1.1"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, OverThreshold: false, TrafficUsed: 0, MaxTraffic: 200, Status: "Stopped"},
 		},
 	}
 
@@ -169,8 +168,8 @@ func TestFailoverAfterConsecutiveStartFailures(t *testing.T) {
 		StopStandby:      true,
 		MaxStartFailures: 3,
 		Members: []Member{
-			{AccountID: 1, Position: 0, Status: "Stopped", ConsecutiveFailures: 2}, // 3rd failure triggers failover
-			{AccountID: 2, Position: 1, Status: "Stopped", PublicIP: "2.2.2.2"},
+			{AccountID: 1, Position: 0, TrafficKnown: true, Status: "Stopped", ConsecutiveFailures: 2},
+			{AccountID: 2, Position: 1, TrafficKnown: true, Status: "Stopped", PublicIP: "2.2.2.2"},
 		},
 	}
 
@@ -200,8 +199,8 @@ func TestGlobalFuseAndMonthlyResetRecovery(t *testing.T) {
 		ActiveAccountID: 1,
 		StopStandby:     true,
 		Members: []Member{
-			{AccountID: 1, Position: 0, OverThreshold: true, Status: "Running", ShutdownMode: "StopCharging"},
-			{AccountID: 2, Position: 1, OverThreshold: true, Status: "Stopped", ShutdownMode: "StopCharging"},
+			{AccountID: 1, Position: 0, TrafficKnown: true, OverThreshold: true, Status: "Running", ShutdownMode: "StopCharging"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, OverThreshold: true, Status: "Stopped", ShutdownMode: "StopCharging"},
 		},
 	}
 
@@ -216,7 +215,6 @@ func TestGlobalFuseAndMonthlyResetRecovery(t *testing.T) {
 		t.Fatalf("expected acct 1 stopped on global fuse")
 	}
 
-	// Next month: traffic resets below threshold -> auto recovery!
 	ctrl.events = nil
 	p.GlobalFused = true
 	p.Members[0].OverThreshold = false
@@ -249,18 +247,16 @@ func TestBalanceSwitchesWhenDeltaExceedsThreshold(t *testing.T) {
 		BalanceDeltaGB:       10,
 		StopStandby:          true,
 		Members: []Member{
-			{AccountID: 1, Position: 0, TrafficUsed: 55, MaxTraffic: 200, Status: "Running", PublicIP: "1.1.1.1", ShutdownMode: "StopCharging"},
-			{AccountID: 2, Position: 1, TrafficUsed: 40, MaxTraffic: 200, Status: "Stopped", PublicIP: "2.2.2.2", ShutdownMode: "StopCharging"},
+			{AccountID: 1, Position: 0, TrafficKnown: true, TrafficUsed: 55, MaxTraffic: 200, Status: "Running", PublicIP: "1.1.1.1", ShutdownMode: "StopCharging"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, TrafficUsed: 40, MaxTraffic: 200, Status: "Stopped", PublicIP: "2.2.2.2", ShutdownMode: "StopCharging"},
 		},
 	}
 
-	// Non-evaluation hour (04:00) -> no switch
 	resNoop, err := eng.Evaluate(context.Background(), p, time.Date(2026, 11, 30, 4, 0, 0, 0, time.UTC))
 	if err != nil || resNoop.Action != "none" {
 		t.Fatalf("expected no-op off interval, got %+v err=%v", resNoop, err)
 	}
 
-	// Evaluation hour (06:00) and delta 15 >= 10 -> switch to acct 2
 	resSwitch, err := eng.Evaluate(context.Background(), p, time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC))
 	if err != nil || resSwitch.ActiveAccountID != 2 || resSwitch.Action != "balance_switch" {
 		t.Fatalf("expected balance switch to 2, got %+v err=%v", resSwitch, err)
@@ -276,7 +272,6 @@ func TestShiftDailyAndMonthlySchedules(t *testing.T) {
 
 	eng := NewEngine(ctrl, WithPollDelay(time.Millisecond), WithMaxWaitAttempts(2))
 
-	// Daily shift: A=12h (0..11), B=12h (12..23)
 	daily := Pool{
 		ID:              30,
 		Mode:            ModeShift,
@@ -285,8 +280,8 @@ func TestShiftDailyAndMonthlySchedules(t *testing.T) {
 		ActiveAccountID: 1,
 		StopStandby:     true,
 		Members: []Member{
-			{AccountID: 1, Position: 0, ShiftValue: 12, Status: "Running", PublicIP: "1.1.1.1", ShutdownMode: "StopCharging"},
-			{AccountID: 2, Position: 1, ShiftValue: 12, Status: "Stopped", PublicIP: "2.2.2.2", ShutdownMode: "StopCharging"},
+			{AccountID: 1, Position: 0, TrafficKnown: true, ShiftValue: 12, Status: "Running", PublicIP: "1.1.1.1", ShutdownMode: "StopCharging"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, ShiftValue: 12, Status: "Stopped", PublicIP: "2.2.2.2", ShutdownMode: "StopCharging"},
 		},
 	}
 	res, err := eng.Evaluate(context.Background(), daily, time.Date(2026, 11, 30, 14, 0, 0, 0, time.UTC))
@@ -294,7 +289,6 @@ func TestShiftDailyAndMonthlySchedules(t *testing.T) {
 		t.Fatalf("expected daily shift to 2 at 14:00, got %+v err=%v", res, err)
 	}
 
-	// Monthly shift: A=10d (1..10), B=remaining (11..31)
 	ctrl.events = nil
 	ctrl.statusByAcct[1] = "Running"
 	ctrl.statusByAcct[2] = "Stopped"
@@ -306,8 +300,8 @@ func TestShiftDailyAndMonthlySchedules(t *testing.T) {
 		ActiveAccountID: 1,
 		StopStandby:     true,
 		Members: []Member{
-			{AccountID: 1, Position: 0, ShiftValue: 10, Status: "Running", PublicIP: "1.1.1.1", ShutdownMode: "StopCharging"},
-			{AccountID: 2, Position: 1, ShiftValue: 10, Status: "Stopped", PublicIP: "2.2.2.2", ShutdownMode: "StopCharging"},
+			{AccountID: 1, Position: 0, TrafficKnown: true, ShiftValue: 10, Status: "Running", PublicIP: "1.1.1.1", ShutdownMode: "StopCharging"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, ShiftValue: 10, Status: "Stopped", PublicIP: "2.2.2.2", ShutdownMode: "StopCharging"},
 		},
 	}
 	resM, err := eng.Evaluate(context.Background(), monthly, time.Date(2026, 11, 25, 8, 0, 0, 0, time.UTC))
@@ -332,9 +326,9 @@ func TestHandoffSkipsFailedTargetAndFallsThroughToThird(t *testing.T) {
 		ActiveAccountID: 1,
 		StopStandby:     true,
 		Members: []Member{
-			{AccountID: 1, Position: 0, OverThreshold: true, Status: "Running", ShutdownMode: "StopCharging"},
-			{AccountID: 2, Position: 1, OverThreshold: false, Status: "Stopped"},
-			{AccountID: 3, Position: 2, OverThreshold: false, Status: "Stopped", PublicIP: "3.3.3.3"},
+			{AccountID: 1, Position: 0, TrafficKnown: true, OverThreshold: true, Status: "Running", ShutdownMode: "StopCharging"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, OverThreshold: false, Status: "Stopped"},
+			{AccountID: 3, Position: 2, TrafficKnown: true, OverThreshold: false, Status: "Stopped", PublicIP: "3.3.3.3"},
 		},
 	}
 
@@ -345,7 +339,6 @@ func TestHandoffSkipsFailedTargetAndFallsThroughToThird(t *testing.T) {
 }
 
 func TestHandoffStopsStartedVMOnProbeFailureAndAbortsOnDNSError(t *testing.T) {
-	// 1. Probe fails on B -> must stop B before moving to C
 	ctrl := newFakeController()
 	ctrl.statusByAcct[1] = "Running"
 	ctrl.statusByAcct[2] = "Stopped"
@@ -363,9 +356,9 @@ func TestHandoffStopsStartedVMOnProbeFailureAndAbortsOnDNSError(t *testing.T) {
 		StopStandby:     true,
 		ProbePort:       443,
 		Members: []Member{
-			{AccountID: 1, Position: 0, OverThreshold: true, Status: "Running", ShutdownMode: "StopCharging"},
-			{AccountID: 2, Position: 1, OverThreshold: false, Status: "Stopped", ShutdownMode: "StopCharging"},
-			{AccountID: 3, Position: 2, OverThreshold: false, Status: "Stopped", ShutdownMode: "StopCharging"},
+			{AccountID: 1, Position: 0, TrafficKnown: true, OverThreshold: true, Status: "Running", ShutdownMode: "StopCharging"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, OverThreshold: false, Status: "Stopped", ShutdownMode: "StopCharging"},
+			{AccountID: 3, Position: 2, TrafficKnown: true, OverThreshold: false, Status: "Stopped", ShutdownMode: "StopCharging"},
 		},
 	}
 	res, err := eng.Evaluate(context.Background(), p, time.Now())
@@ -376,7 +369,7 @@ func TestHandoffStopsStartedVMOnProbeFailureAndAbortsOnDNSError(t *testing.T) {
 		t.Fatalf("expected failed candidate 2 to be stopped, got %s", ctrl.statusByAcct[2])
 	}
 
-	// 2. Cloudflare SyncDNS error -> must stop B and abort WITHOUT starting C!
+	// Complete DNS failure (0 records updated) -> stop B, never boot C, and HARD STOP exhausted A!
 	ctrl2 := newFakeController()
 	ctrl2.statusByAcct[1] = "Running"
 	ctrl2.statusByAcct[2] = "Stopped"
@@ -387,12 +380,99 @@ func TestHandoffStopsStartedVMOnProbeFailureAndAbortsOnDNSError(t *testing.T) {
 
 	eng2 := NewEngine(ctrl2, WithPollDelay(time.Millisecond), WithMaxWaitAttempts(1))
 	p.ProbePort = 0
-	_, err2 := eng2.Evaluate(context.Background(), p, time.Now())
+	res2, err2 := eng2.Evaluate(context.Background(), p, time.Now())
 	if err2 == nil {
 		t.Fatal("expected DNS error to abort handoff")
 	}
+	if res2.Action != "hard_stop" || ctrl2.statusByAcct[1] != "Stopped" {
+		t.Fatalf("exhausted active 1 MUST be hard-stopped when failover fails: res=%+v statuses=%v", res2, ctrl2.statusByAcct)
+	}
 	if ctrl2.statusByAcct[2] != "Stopped" || ctrl2.statusByAcct[3] != "Stopped" {
 		t.Fatalf("DNS error must clean up B and never boot C: statuses=%v", ctrl2.statusByAcct)
+	}
+}
+
+func TestPartialDNSErrorKeepsReplacementRunning(t *testing.T) {
+	ctrl := newFakeController()
+	ctrl.statusByAcct[1] = "Running"
+	ctrl.statusByAcct[2] = "Stopped"
+	ctrl.ipByAcct[2] = "2.2.2.2"
+	ctrl.dnsErr = &PartialDNSError{Err: errors.New("record 2 failed after record 1 succeeded")}
+
+	eng := NewEngine(ctrl, WithPollDelay(time.Millisecond), WithMaxWaitAttempts(1))
+	p := Pool{
+		ID:              55,
+		Mode:            ModeRelay,
+		Enabled:         true,
+		ActiveAccountID: 1,
+		StopStandby:     true,
+		Members: []Member{
+			{AccountID: 1, Position: 0, TrafficKnown: true, OverThreshold: true, Status: "Running", ShutdownMode: "StopCharging"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, OverThreshold: false, Status: "Stopped", ShutdownMode: "StopCharging"},
+		},
+	}
+	_, err := eng.Evaluate(context.Background(), p, time.Now())
+	if err == nil {
+		t.Fatal("expected partial DNS error")
+	}
+	if ctrl.statusByAcct[2] != "Running" {
+		t.Fatalf("replacement 2 MUST stay running after partial DNS cutover, got %s", ctrl.statusByAcct[2])
+	}
+}
+
+func TestRequiredIPv6AndUnpolledAndAbsentAndStandbyReconcile(t *testing.T) {
+	// 1. RequiredIPv6 blocks IPv4-only candidate 2; unpolled member 3 (TrafficKnown=false) skipped
+	ctrl := newFakeController()
+	ctrl.statusByAcct[1] = StatusAbsent
+	ctrl.statusByAcct[2] = "Stopped"
+	ctrl.statusByAcct[3] = "Stopped"
+	ctrl.statusByAcct[4] = "Stopped"
+	ctrl.ipByAcct[2] = "2.2.2.2"
+	ctrl.ipByAcct[3] = "3.3.3.3"
+	ctrl.ipv6ByAcct[3] = "2001:db8::3"
+	ctrl.ipByAcct[4] = "4.4.4.4"
+	ctrl.ipv6ByAcct[4] = "2001:db8::4"
+
+	eng := NewEngine(ctrl, WithPollDelay(time.Millisecond), WithMaxWaitAttempts(1))
+	p := Pool{
+		ID:              56,
+		Mode:            ModeRelay,
+		Enabled:         true,
+		ActiveAccountID: 1,
+		StopStandby:     true,
+		RequiredIPv4:    true,
+		RequiredIPv6:    true,
+		Members: []Member{
+			{AccountID: 1, Position: 0, TrafficKnown: true, Status: StatusAbsent},
+			{AccountID: 2, Position: 1, TrafficKnown: true, Status: "Stopped"},   // missing IPv6
+			{AccountID: 3, Position: 2, TrafficKnown: false, Status: "Stopped"},  // unpolled -> ineligible
+			{AccountID: 4, Position: 3, TrafficKnown: true, Status: "Stopped"},   // dual-stack & polled
+		},
+	}
+	res, err := eng.Evaluate(context.Background(), p, time.Now())
+	if err != nil || res.ActiveAccountID != 4 {
+		t.Fatalf("expected failover from Absent 1 to dual-stack polled 4, got %+v err=%v", res, err)
+	}
+
+	// 2. Healthy active reconciles lingering running standby
+	ctrl2 := newFakeController()
+	ctrl2.statusByAcct[1] = "Running"
+	ctrl2.statusByAcct[2] = "Running"
+	eng2 := NewEngine(ctrl2, WithPollDelay(time.Millisecond), WithMaxWaitAttempts(1))
+	p2 := Pool{
+		ID:              57,
+		Mode:            ModeRelay,
+		Enabled:         true,
+		ActiveAccountID: 1,
+		StopStandby:     true,
+		Members: []Member{
+			{AccountID: 1, Position: 0, TrafficKnown: true, Status: "Running"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, Status: "Running", ShutdownMode: "StopCharging"},
+		},
+	}
+	_, err2 := eng2.Evaluate(context.Background(), p2, time.Now())
+	if err2 != nil || ctrl2.statusByAcct[2] != "Stopped" {
+		t.Fatalf("expected lingering running standby 2 to be stopped, err=%v status=%s", err2, ctrl2.statusByAcct[2])
 	}
 }
 
@@ -407,7 +487,7 @@ func TestGlobalFuseNotClearedWhenRecoveryFails(t *testing.T) {
 		Mode:        ModeRelay,
 		Enabled:     true,
 		GlobalFused: true,
-		Members:     []Member{{AccountID: 1, Position: 0, OverThreshold: false, Status: "Stopped"}},
+		Members:     []Member{{AccountID: 1, Position: 0, TrafficKnown: true, OverThreshold: false, Status: "Stopped"}},
 	}
 	res, err := eng.Evaluate(context.Background(), p, time.Now())
 	if err == nil {
@@ -419,7 +499,6 @@ func TestGlobalFuseNotClearedWhenRecoveryFails(t *testing.T) {
 }
 
 func TestBalanceRespectsDeltaFilterAndShiftDoesNotPingPong(t *testing.T) {
-	// Balance: A=50, B=30 (delta 20 >= 10, fails start), C=48 (delta 2 < 10) -> must NOT switch to C!
 	ctrl := newFakeController()
 	ctrl.statusByAcct[1] = "Running"
 	ctrl.statusByAcct[2] = "Stopped"
@@ -437,9 +516,9 @@ func TestBalanceRespectsDeltaFilterAndShiftDoesNotPingPong(t *testing.T) {
 		BalanceDeltaGB:       10,
 		StopStandby:          true,
 		Members: []Member{
-			{AccountID: 1, Position: 0, TrafficUsed: 50, Status: "Running"},
-			{AccountID: 2, Position: 1, TrafficUsed: 30, Status: "Stopped"},
-			{AccountID: 3, Position: 2, TrafficUsed: 48, Status: "Stopped"},
+			{AccountID: 1, Position: 0, TrafficKnown: true, TrafficUsed: 50, Status: "Running"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, TrafficUsed: 30, Status: "Stopped"},
+			{AccountID: 3, Position: 2, TrafficKnown: true, TrafficUsed: 48, Status: "Stopped"},
 		},
 	}
 	resBal, err := eng.Evaluate(context.Background(), bal, time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC))
@@ -447,7 +526,6 @@ func TestBalanceRespectsDeltaFilterAndShiftDoesNotPingPong(t *testing.T) {
 		t.Fatalf("Balance must NOT switch to acct 3 with delta 2 < 10: res=%+v err=%v", resBal, err)
 	}
 
-	// Shift: A=active, B=scheduled (fails start), C=unscheduled -> must stay on A, NOT ping-pong to C!
 	shift := Pool{
 		ID:              71,
 		Mode:            ModeShift,
@@ -456,9 +534,9 @@ func TestBalanceRespectsDeltaFilterAndShiftDoesNotPingPong(t *testing.T) {
 		ActiveAccountID: 1,
 		StopStandby:     true,
 		Members: []Member{
-			{AccountID: 1, Position: 0, ShiftValue: 8, Status: "Running"},
-			{AccountID: 2, Position: 1, ShiftValue: 8, Status: "Stopped"},
-			{AccountID: 3, Position: 2, ShiftValue: 8, Status: "Stopped"},
+			{AccountID: 1, Position: 0, TrafficKnown: true, ShiftValue: 8, Status: "Running"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, ShiftValue: 8, Status: "Stopped"},
+			{AccountID: 3, Position: 2, TrafficKnown: true, ShiftValue: 8, Status: "Stopped"},
 		},
 	}
 	resShift, errShift := eng.Evaluate(context.Background(), shift, time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC))

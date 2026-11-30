@@ -15,7 +15,19 @@ const (
 
 	ShiftDaily   = "daily"
 	ShiftMonthly = "monthly"
+
+	StatusAbsent = "Absent"
 )
+
+// PartialDNSError signals that at least one DNS record was already updated to the
+// replacement instance before a subsequent record failed. Callers must NOT stop
+// the replacement VM and strand live DNS records.
+type PartialDNSError struct {
+	Err error
+}
+
+func (e *PartialDNSError) Error() string { return e.Err.Error() }
+func (e *PartialDNSError) Unwrap() error { return e.Err }
 
 type Member struct {
 	AccountID           int64   `json:"account_id"`
@@ -23,6 +35,7 @@ type Member struct {
 	ShiftValue          int     `json:"shift_value"` // hours (daily) or days (monthly)
 	ConsecutiveFailures int     `json:"consecutive_failures"`
 	OverThreshold       bool    `json:"over_threshold"`
+	TrafficKnown        bool    `json:"traffic_known"`
 	TrafficUsed         float64 `json:"traffic_used"`
 	MaxTraffic          float64 `json:"max_traffic"`
 	Status              string  `json:"status"`
@@ -43,6 +56,8 @@ type Pool struct {
 	StopStandby          bool      `json:"stop_standby"`
 	MaxStartFailures     int       `json:"max_start_failures"`
 	ProbePort            int       `json:"probe_port"`
+	RequiredIPv4         bool      `json:"-"`
+	RequiredIPv6         bool      `json:"-"`
 	GlobalFused          bool      `json:"global_fused"`
 	LastEvalHourKey      string    `json:"last_eval_hour_key,omitempty"`
 	LastSwitchAt         time.Time `json:"last_switch_at,omitempty"`
@@ -52,7 +67,7 @@ type Pool struct {
 type Result struct {
 	ActiveAccountID int64         `json:"active_account_id"`
 	GlobalFused     bool          `json:"global_fused"`
-	Action          string        `json:"action"` // none | failover | balance_switch | shift_switch | keepalive_start | global_fuse | recover
+	Action          string        `json:"action"` // none | failover | balance_switch | shift_switch | keepalive_start | global_fuse | hard_stop | recover
 	Failures        map[int64]int `json:"failures,omitempty"`
 	LastEvalHourKey string        `json:"last_eval_hour_key,omitempty"`
 	Message         string        `json:"message,omitempty"`
@@ -68,9 +83,10 @@ type Controller interface {
 }
 
 type Engine struct {
-	ctrl            Controller
-	pollDelay       time.Duration
-	maxWaitAttempts int
+	ctrl             Controller
+	pollDelay        time.Duration
+	maxWaitAttempts  int
+	candidateTimeout time.Duration
 }
 
 type Option func(*Engine)
@@ -91,11 +107,20 @@ func WithMaxWaitAttempts(n int) Option {
 	}
 }
 
+func WithCandidateTimeout(d time.Duration) Option {
+	return func(e *Engine) {
+		if d > 0 {
+			e.candidateTimeout = d
+		}
+	}
+}
+
 func NewEngine(ctrl Controller, opts ...Option) *Engine {
 	e := &Engine{
-		ctrl:            ctrl,
-		pollDelay:       5 * time.Second,
-		maxWaitAttempts: 60,
+		ctrl:             ctrl,
+		pollDelay:        5 * time.Second,
+		maxWaitAttempts:  18, // 18 * 5s = 90s per candidate
+		candidateTimeout: 90 * time.Second,
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -129,11 +154,17 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 		res.Failures[m.AccountID] = m.ConsecutiveFailures
 	}
 
-	// 1. Check if all members are over threshold -> Global Fuse
-	eligible := eligibleMembers(members)
-	if len(eligible) == 0 {
+	// 1. Check if ALL members are over threshold -> Global Fuse
+	allOver := true
+	for _, m := range members {
+		if !m.OverThreshold {
+			allOver = false
+			break
+		}
+	}
+	if allOver {
 		for _, m := range members {
-			if m.Status != "Stopped" && m.Status != "Stopping" {
+			if m.Status != "Stopped" && m.Status != "Stopping" && m.Status != StatusAbsent {
 				_ = e.ctrl.StopInstance(ctx, m.AccountID, effectiveShutdown(m.ShutdownMode))
 			}
 		}
@@ -148,8 +179,13 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 		return res, nil
 	}
 
+	eligible := eligibleMembers(members)
+
 	// 2. Recover from Global Fuse only AFTER handoff succeeds (never clear GlobalFused prematurely).
 	if p.GlobalFused {
+		if len(eligible) == 0 {
+			return res, nil
+		}
 		candidates := e.orderedCandidates(p, members, now, 0)
 		target, err := e.handoffToAny(ctx, p, candidates, members, 0, &res)
 		if err != nil {
@@ -178,11 +214,22 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 		return res, nil
 	}
 
-	// 3. Active member over threshold -> immediate atomic failover (Start next -> Probe -> DNS -> Stop prev)
+	// 3. Active member over threshold -> immediate atomic failover; if failover fails, HARD STOP exhausted active!
 	if active.OverThreshold {
 		candidates := e.orderedCandidates(p, members, now, active.AccountID)
 		target, err := e.handoffToAny(ctx, p, candidates, members, active.AccountID, &res)
 		if err != nil {
+			// Hard quota enforcement: never leave an exhausted active instance running when failover is blocked.
+			if active.Status != "Stopped" && active.Status != "Stopping" && active.Status != StatusAbsent {
+				stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				_ = e.ctrl.StopInstance(stopCtx, active.AccountID, effectiveShutdown(active.ShutdownMode))
+				cancel()
+				res.Action = "hard_stop"
+				res.Message = fmt.Sprintf("account %d over threshold and failover failed; hard-stopped active to prevent overage", active.AccountID)
+				e.ctrl.Notify(ctx, "pool_hard_stop", "流量池超限强停保护",
+					fmt.Sprintf("流量池 %s 当班账号 #%d 已超阈值且无可用接替机，已强制停机防超额扣费。", p.Name, active.AccountID),
+					map[string]string{"流量池": p.Name, "当班账号": fmt.Sprintf("#%d", active.AccountID), "失败原因": err.Error()})
+			}
 			return res, err
 		}
 		res.ActiveAccountID = target.AccountID
@@ -194,12 +241,30 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 		return res, nil
 	}
 
-	// 4. Active member stopped -> attempt keep-alive; failover after MaxStartFailures
+	// 4. Active member confirmed absent/released by Aliyun -> immediate failover
+	if active.Status == StatusAbsent {
+		candidates := e.orderedCandidates(p, members, now, active.AccountID)
+		target, hErr := e.handoffToAny(ctx, p, candidates, members, active.AccountID, &res)
+		if hErr != nil {
+			return res, hErr
+		}
+		res.ActiveAccountID = target.AccountID
+		res.Action = "failover"
+		res.Message = fmt.Sprintf("active account %d confirmed absent/released; failed over to %d", active.AccountID, target.AccountID)
+		e.ctrl.Notify(ctx, "pool_failover", "流量池实例缺失故障转移",
+			fmt.Sprintf("流量池 %s 当班账号 #%d 实例已不存在/被释放，已切换至 #%d。", p.Name, active.AccountID, target.AccountID),
+			map[string]string{"流量池": p.Name, "原当班": fmt.Sprintf("#%d", active.AccountID), "新当班": fmt.Sprintf("#%d", target.AccountID)})
+		return res, nil
+	}
+
+	// 5. Active member stopped -> attempt keep-alive; failover after MaxStartFailures
 	if active.Status == "Stopped" {
 		err := e.ctrl.StartInstance(ctx, active.AccountID)
 		if err == nil {
-			status, ip4, ip6, rErr := e.waitForReady(ctx, active.AccountID, p.ProbePort)
-			if rErr == nil && status == "Running" && (ip4 != "" || ip6 != "") {
+			candCtx, cancel := e.candidateContext(ctx)
+			status, ip4, ip6, rErr := e.waitForReady(candCtx, active.AccountID, p)
+			cancel()
+			if rErr == nil && status == "Running" && hasRequiredIPs(p, ip4, ip6) {
 				res.Failures[active.AccountID] = 0
 				res.Action = "keepalive_start"
 				res.Message = fmt.Sprintf("restarted stopped active account %d", active.AccountID)
@@ -231,7 +296,19 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 		return res, err
 	}
 
-	// 5. Mode-specific scheduled evaluation (active is healthy and below threshold)
+	// 6. Reconcile any lingering running standby members if StopStandby is enabled (retries prior failed stops).
+	if p.StopStandby {
+		for _, m := range members {
+			if m.AccountID == active.AccountID {
+				continue
+			}
+			if m.Status != "Stopped" && m.Status != "Stopping" && m.Status != StatusAbsent {
+				_ = e.ctrl.StopInstance(ctx, m.AccountID, effectiveShutdown(m.ShutdownMode))
+			}
+		}
+	}
+
+	// 7. Mode-specific scheduled evaluation (active is healthy and below threshold)
 	switch p.Mode {
 	case ModeRelay:
 		return res, nil
@@ -249,7 +326,6 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 		if now.Hour()%interval != 0 || p.LastEvalHourKey == hourKey {
 			return res, nil
 		}
-		// Only consider candidates strictly satisfying (active.TrafficUsed - m.TrafficUsed) >= delta.
 		var candidates []Member
 		for _, m := range sortByTrafficExcluding(eligible, active.AccountID) {
 			if (active.TrafficUsed - m.TrafficUsed) >= delta {
@@ -275,10 +351,9 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 
 	case ModeShift:
 		scheduled, ok := scheduledShiftMember(members, p.ShiftPeriod, now)
-		if !ok || scheduled.AccountID == active.AccountID || scheduled.OverThreshold {
+		if !ok || scheduled.AccountID == active.AccountID || scheduled.OverThreshold || !scheduled.TrafficKnown {
 			return res, nil
 		}
-		// Only attempt handoff to the scheduled member to prevent ping-ponging between unscheduled standbys.
 		target, err := e.handoffToAny(ctx, p, []Member{scheduled}, members, active.AccountID, &res)
 		if err != nil {
 			return res, err
@@ -295,15 +370,25 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 	return res, nil
 }
 
+func (e *Engine) candidateContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if e.candidateTimeout > 0 {
+		return context.WithTimeout(parent, e.candidateTimeout)
+	}
+	return context.WithCancel(parent)
+}
+
 // handoffToAny executes the strict atomic handoff sequence:
-// 1) Start target -> 2) Wait Running & IP -> 3) Optional TCP probe -> 4) Sync DNS -> 5) Stop previous/standby.
-// Cleans up started VMs on readiness failure and aborts immediately on SyncDNS errors (never storms standby VMs).
+// 1) Start target -> 2) Wait Running & required IP families -> 3) Optional TCP probe -> 4) Sync DNS -> 5) Stop previous/standby.
 func (e *Engine) handoffToAny(ctx context.Context, p Pool, candidates []Member, allMembers []Member, prevID int64, res *Result) (Member, error) {
 	if len(candidates) == 0 {
 		return Member{}, errors.New("no eligible failover candidate available")
 	}
 	var lastErr error
 	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
 		startedByUs := false
 		if cand.Status != "Running" {
 			if err := e.ctrl.StartInstance(ctx, cand.AccountID); err != nil {
@@ -313,11 +398,16 @@ func (e *Engine) handoffToAny(ctx context.Context, p Pool, candidates []Member, 
 			}
 			startedByUs = true
 		}
-		status, ip4, ip6, err := e.waitForReady(ctx, cand.AccountID, p.ProbePort)
-		if err != nil || status != "Running" || (ip4 == "" && ip6 == "") {
+		candCtx, cancel := e.candidateContext(ctx)
+		status, ip4, ip6, err := e.waitForReady(candCtx, cand.AccountID, p)
+		cancel()
+		if err != nil || status != "Running" || !hasRequiredIPs(p, ip4, ip6) {
 			res.Failures[cand.AccountID] = cand.ConsecutiveFailures + 1
 			if startedByUs && p.StopStandby {
-				_ = e.ctrl.StopInstance(ctx, cand.AccountID, effectiveShutdown(cand.ShutdownMode))
+				// Use bounded cleanup context so expired candidate deadline never skips cleanup stop.
+				cleanCtx, cCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = e.ctrl.StopInstance(cleanCtx, cand.AccountID, effectiveShutdown(cand.ShutdownMode))
+				cCancel()
 			}
 			if err != nil {
 				lastErr = err
@@ -327,9 +417,15 @@ func (e *Engine) handoffToAny(ctx context.Context, p Pool, candidates []Member, 
 			continue
 		}
 		if err := e.ctrl.SyncDNS(ctx, p.ID, ip4, ip6); err != nil {
-			// Cloudflare/DNS failure is not a candidate VM defect — clean up and abort without booting other standbys.
+			var partialErr *PartialDNSError
+			if errors.As(err, &partialErr) {
+				// At least one live DNS record already points to cand — keep cand running so DNS is not stranded!
+				return Member{}, fmt.Errorf("handoff partial dns failure (keeping replacement #%d running): %w", cand.AccountID, err)
+			}
 			if startedByUs && p.StopStandby {
-				_ = e.ctrl.StopInstance(ctx, cand.AccountID, effectiveShutdown(cand.ShutdownMode))
+				cleanCtx, cCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = e.ctrl.StopInstance(cleanCtx, cand.AccountID, effectiveShutdown(cand.ShutdownMode))
+				cCancel()
 			}
 			return Member{}, fmt.Errorf("handoff aborted: sync dns failed: %w", err)
 		}
@@ -339,7 +435,7 @@ func (e *Engine) handoffToAny(ctx context.Context, p Pool, candidates []Member, 
 				if m.AccountID == cand.AccountID {
 					continue
 				}
-				if m.AccountID == prevID || (m.Status != "Stopped" && m.Status != "Stopping") {
+				if m.AccountID == prevID || (m.Status != "Stopped" && m.Status != "Stopping" && m.Status != StatusAbsent) {
 					_ = e.ctrl.StopInstance(ctx, m.AccountID, effectiveShutdown(m.ShutdownMode))
 				}
 			}
@@ -349,7 +445,17 @@ func (e *Engine) handoffToAny(ctx context.Context, p Pool, candidates []Member, 
 	return Member{}, fmt.Errorf("all handoff candidates failed: %w", lastErr)
 }
 
-func (e *Engine) waitForReady(ctx context.Context, accountID int64, probePort int) (string, string, string, error) {
+func hasRequiredIPs(p Pool, ip4, ip6 string) bool {
+	if p.RequiredIPv4 && ip4 == "" {
+		return false
+	}
+	if p.RequiredIPv6 && ip6 == "" {
+		return false
+	}
+	return ip4 != "" || ip6 != ""
+}
+
+func (e *Engine) waitForReady(ctx context.Context, accountID int64, p Pool) (string, string, string, error) {
 	var status, ip4, ip6 string
 	var err error
 	for attempt := 0; attempt < e.maxWaitAttempts; attempt++ {
@@ -358,9 +464,9 @@ func (e *Engine) waitForReady(ctx context.Context, accountID int64, probePort in
 		if probeIP == "" {
 			probeIP = ip6
 		}
-		if err == nil && status == "Running" && probeIP != "" {
-			if probePort > 0 {
-				if pErr := e.ctrl.ProbePort(ctx, probeIP, probePort); pErr != nil {
+		if err == nil && status == "Running" && hasRequiredIPs(p, ip4, ip6) {
+			if p.ProbePort > 0 {
+				if pErr := e.ctrl.ProbePort(ctx, probeIP, p.ProbePort); pErr != nil {
 					err = pErr
 				} else {
 					return status, ip4, ip6, nil
@@ -376,7 +482,7 @@ func (e *Engine) waitForReady(ctx context.Context, accountID int64, probePort in
 		}
 	}
 	if err == nil {
-		err = errors.New("timed out waiting for instance Running + IP")
+		err = errors.New("timed out waiting for instance Running + required IPs")
 	}
 	return status, ip4, ip6, err
 }
@@ -387,7 +493,7 @@ func (e *Engine) orderedCandidates(p Pool, members []Member, now time.Time, excl
 		return sortByTrafficExcluding(eligible, excludeID)
 	}
 	if p.Mode == ModeShift {
-		if sched, ok := scheduledShiftMember(members, p.ShiftPeriod, now); ok && !sched.OverThreshold && sched.AccountID != excludeID {
+		if sched, ok := scheduledShiftMember(members, p.ShiftPeriod, now); ok && !sched.OverThreshold && sched.TrafficKnown && sched.AccountID != excludeID {
 			return prioritizeMember(eligible, sched.AccountID, excludeID)
 		}
 	}
@@ -403,7 +509,7 @@ func (e *Engine) orderedCandidates(p Pool, members []Member, now time.Time, excl
 func eligibleMembers(members []Member) []Member {
 	var out []Member
 	for _, m := range members {
-		if !m.OverThreshold {
+		if !m.OverThreshold && m.TrafficKnown && m.Status != StatusAbsent {
 			out = append(out, m)
 		}
 	}

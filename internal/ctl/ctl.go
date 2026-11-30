@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -52,7 +53,19 @@ func Run(ctx context.Context, args []string, opts ...Options) error {
 		o.Stderr = os.Stderr
 	}
 	if o.HTTPClient == nil {
-		o.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+		o.HTTPClient = &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				// Never forward credentials across origins on redirect.
+				if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+					return http.ErrUseLastResponse
+				}
+				if len(via) >= 5 {
+					return errors.New("stopped after 5 redirects")
+				}
+				return nil
+			},
+		}
 	}
 
 	fs := flag.NewFlagSet("ctl", flag.ContinueOnError)
@@ -78,16 +91,21 @@ func Run(ctx context.Context, args []string, opts ...Options) error {
 		}
 		baseURL = listenToBaseURL(listen)
 	}
-	pluginToken := strings.TrimSpace(*tokenFlag)
-	if pluginToken == "" {
-		pluginToken = strings.TrimSpace(os.Getenv("CDT_PLUGIN_TOKEN"))
-	}
-	if pluginToken == "" {
-		pluginToken = strings.TrimSpace(fileEnv["CDT_PLUGIN_TOKEN"])
-	}
-	apiKey := strings.TrimSpace(*apiKeyFlag)
+	explicitToken := strings.TrimSpace(*tokenFlag)
+	explicitAPIKey := strings.TrimSpace(*apiKeyFlag)
+	apiKey := explicitAPIKey
 	if apiKey == "" {
 		apiKey = strings.TrimSpace(os.Getenv("CDT_API_KEY"))
+	}
+
+	// Never send implicit local CDT_PLUGIN_TOKEN to a non-loopback remote URL,
+	// and always honor an explicit --api-key over implicit env/file plugin tokens.
+	pluginToken := explicitToken
+	if pluginToken == "" && explicitAPIKey == "" && isLoopbackURL(baseURL) {
+		pluginToken = strings.TrimSpace(os.Getenv("CDT_PLUGIN_TOKEN"))
+		if pluginToken == "" {
+			pluginToken = strings.TrimSpace(fileEnv["CDT_PLUGIN_TOKEN"])
+		}
 	}
 
 	c := &Client{
@@ -1072,6 +1090,19 @@ func loadEnvFile(path string) map[string]string {
 		out[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
 	}
 	return out
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func listenToBaseURL(listen string) string {
