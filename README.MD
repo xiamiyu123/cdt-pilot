@@ -23,6 +23,20 @@
 4. **Komari v1.6+ 原生融合插件（`komari-plugin/`）**
    - **独立面板优先 + Komari 无缝联动**：既可作为独立 HTTPS 控制台（如 `https://cdt.example.com`）运行，也可通过原生插件挂载到 Komari Admin 侧边栏（`X-Plugin-Token` 回环免二次登录）。
    - **公开状态页 100% 原生视觉**：不向 Komari 公开页面注入外来 HTML，而是调用 Komari 原生 `admin:calibrateClientTraffic`（及可选月限额同步），用阿里云 CDT 官方精确流量校准绑定节点的原生流量进度条。
+5. **完整命令行控制面（`cdt-pilot ctl`）**
+   - 自动读取本机 `/etc/cdt-pilot.env`（或通过 `--url` / `--token` / `--api-key` 远程连接），支持 `--json` 输出供脚本与自动化代理调用：
+     ```bash
+     cdt-pilot ctl status
+     cdt-pilot ctl config set --threshold 95 --continuous-fuse true --shutdown-mode StopCharging
+     cdt-pilot ctl account add --ak LTAIxxx --sk xxx --region cn-hongkong --instance i-xxx --remark HK-1
+     cdt-pilot ctl account start 1 && cdt-pilot ctl account refresh all
+     cdt-pilot ctl pool create --name HK-Pool --mode relay --members 1,2 --probe-port 443
+     cdt-pilot ctl ddns add --name hk.example.com --zone <zone_id> --token <cf_token> --target pool:1
+     cdt-pilot ctl komari config --url http://127.0.0.1:25774 --api-key <key> --enabled true
+     cdt-pilot ctl komari bind --account 1 --node <uuid> && cdt-pilot ctl komari sync
+     cdt-pilot ctl notify email --enabled true --host smtp.163.com --port 465 --to a@b.com --user u --pass p --security ssl
+     cdt-pilot ctl logs list --tab action --limit 30
+     ```
 
 ### 快速构建与测试
 

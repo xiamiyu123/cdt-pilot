@@ -6,6 +6,7 @@ cd "$ROOT"
 
 echo "=== [1/4] Go Unit & Integration Tests (with -race) ==="
 go test -race -count=1 \
+  ./internal/ctl/... \
   ./internal/ddns/... \
   ./internal/pool/... \
   ./internal/komari/... \

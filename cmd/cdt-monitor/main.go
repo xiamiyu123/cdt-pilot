@@ -17,6 +17,7 @@ import (
 	_ "time/tzdata"
 
 	"github.com/wang4386/CDT-Monitor/internal/aliyun"
+	"github.com/wang4386/CDT-Monitor/internal/ctl" // [cdt-pilot]
 	"github.com/wang4386/CDT-Monitor/internal/engine"
 	"github.com/wang4386/CDT-Monitor/internal/httpapi"
 	"github.com/wang4386/CDT-Monitor/internal/notify"
@@ -35,6 +36,14 @@ func main() {
 	command := "serve"
 	if len(os.Args) > 1 && os.Args[1][0] != '-' {
 		command = os.Args[1]
+		if command == "ctl" {
+			// [cdt-pilot] Full CLI control plane over local/remote HTTP API.
+			if err := ctl.Run(context.Background(), os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "error:", err)
+				os.Exit(1)
+			}
+			return
+		}
 		os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
 	}
 	dataDir := flag.String("data", envOr("CDT_DATA_DIR", "./data"), "persistent data directory")
