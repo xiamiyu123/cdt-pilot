@@ -449,7 +449,8 @@ func trafficFromResponse(result map[string]any, class string) (float64, error) {
 			total += number(obj["Traffic"])
 		}
 	}
-	return total / (1024 * 1024 * 1024), nil
+	// [cdt-pilot] Conservative decimal GB (1e9) instead of binary GiB (1024^3) to prevent overage surprises.
+	return total / 1e9, nil
 }
 
 func hasTrafficDetails(result map[string]any) bool {

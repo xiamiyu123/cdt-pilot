@@ -14,6 +14,14 @@ function cookie(name: string) {
   return value ? decodeURIComponent(value.slice(prefix.length)) : ''
 }
 
+// [cdt-pilot] Resolve API prefix automatically when embedded under Komari plugin proxy.
+function apiPrefix(): string {
+  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/api/plugin/cdt-pilot')) {
+    return '/api/plugin/cdt-pilot'
+  }
+  return ''
+}
+
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
@@ -21,7 +29,8 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     const csrf = cookie('cdt_csrf')
     if (csrf) headers.set('X-CDT-CSRF', csrf)
   }
-  const response = await fetch(path, { ...init, headers, credentials: 'same-origin' })
+  const resolvedPath = path.startsWith('/') ? `${apiPrefix()}${path}` : path
+  const response = await fetch(resolvedPath, { ...init, headers, credentials: 'same-origin' })
   if (response.status === 204) return undefined as T
   const body = await response.json().catch(() => ({}))
   if (!response.ok) {

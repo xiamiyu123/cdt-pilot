@@ -1,0 +1,54 @@
+{
+  "name": "CDT-Pilot",
+  "short": "cdt-pilot",
+  "version": "1.0.0",
+  "description": "Aliyun CDT traffic monitor, multi-account pool rotation (Relay / Balance / Shift), Cloudflare DDNS cutover, and Komari native node traffic calibration.",
+  "author": "xiamiyu",
+  "entry": "script.js",
+  "permissions": {
+    "allowRoutes": true,
+    "node": true
+  },
+  "pages": [
+    {
+      "title": {
+        "zh_CN": "CDT 调度面板",
+        "en": "CDT Pilot"
+      },
+      "type": "redirect",
+      "url": "/api/plugin/cdt-pilot/",
+      "visibility": "admin"
+    }
+  ],
+  "configuration": {
+    "type": "managed",
+    "data": [
+      {
+        "key": "backendUrl",
+        "name": {
+          "zh_CN": "CDT-Pilot 后端地址",
+          "en": "CDT-Pilot Backend URL"
+        },
+        "type": "string",
+        "default": "http://127.0.0.1:43210",
+        "help": {
+          "zh_CN": "本机 cdt-pilot Go 守护进程监听地址",
+          "en": "Local address of the cdt-pilot Go daemon"
+        }
+      },
+      {
+        "key": "pluginToken",
+        "name": {
+          "zh_CN": "回环免登录密钥 (CDT_PLUGIN_TOKEN)",
+          "en": "Loopback Plugin Token"
+        },
+        "type": "string",
+        "default": "",
+        "help": {
+          "zh_CN": "填写 /etc/cdt-pilot.env 中的 CDT_PLUGIN_TOKEN 实现 Komari 后台免二次登录",
+          "en": "Must match CDT_PLUGIN_TOKEN in /etc/cdt-pilot.env for zero-login Admin access"
+        }
+      }
+    ]
+  }
+}

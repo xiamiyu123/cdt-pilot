@@ -23,6 +23,7 @@ type SelectOption = { value: string; label: string; meta?: string }
 type SelectPosition = { left: number; top: number; width: number; maxHeight: number; placement: 'up' | 'down' }
 
 const HistoryChart = lazy(() => import('./HistoryChart'))
+const PilotModal = lazy(() => import('./PilotModal')) // [cdt-pilot]
 
 const regions: SelectOption[] = [
   ['cn-hongkong', '中国香港'], ['cn-hangzhou', '华东 1（杭州）'], ['cn-shanghai', '华东 2（上海）'],
@@ -46,6 +47,7 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([])
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [adminOpen, setAdminOpen] = useState(false)
+  const [pilotOpen, setPilotOpen] = useState(false) // [cdt-pilot]
   const [historyAccount, setHistoryAccount] = useState<AccountSummary | null>(null)
 
   const notify = useCallback((message: string, tone: Toast['tone'] = 'info') => {
@@ -75,6 +77,12 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
+        // [cdt-pilot] Check Komari plugin zero-login session first.
+        const pilotSess = await api<{ authenticated: boolean; via_plugin: boolean }>('/api/v1/pilot/session').catch(() => null)
+        if (pilotSess?.authenticated && pilotSess?.via_plugin) {
+          await loadDashboard()
+          return
+        }
         const init = await api<{ initialized: boolean }>('/api/v1/system/init-status')
         if (!init.initialized) {
           setPhase('setup')
@@ -112,6 +120,7 @@ export default function App() {
         onRefresh={refreshStatus}
         onSettings={() => setSettingsOpen(true)}
         onAdmin={() => setAdminOpen(true)}
+        onPilot={() => setPilotOpen(true)}
         onHistory={setHistoryAccount}
         onConfigChange={setConfig}
         notify={notify}
@@ -126,6 +135,11 @@ export default function App() {
         />
       )}
       {adminOpen && <AdminSettingsPanel onClose={() => setAdminOpen(false)} notify={notify} />}
+      {pilotOpen && config && (
+        <Suspense fallback={null}>
+          <PilotModal accounts={config.accounts} onClose={() => setPilotOpen(false)} notify={notify} />
+        </Suspense>
+      )}
       {historyAccount && <HistoryModal account={historyAccount} onClose={() => setHistoryAccount(null)} />}
       <ToastStack items={toasts} />
     </>
@@ -273,8 +287,8 @@ function Login({ onComplete }: { onComplete: () => Promise<void> }) {
   )
 }
 
-function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, onConfigChange, notify, onLogout }: {
-  status: StatusResponse; config: Config; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: () => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
+function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onPilot, onHistory, onConfigChange, notify, onLogout }: {
+  status: StatusResponse; config: Config; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: () => void; onAdmin: () => void; onPilot: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
 }) {
   const [configuringAccount, setConfiguringAccount] = useState<Account | null>(null)
 	const [ipSelection, setIPSelection] = useState<{ account: AccountSummary; anchor: HTMLElement } | null>(null)
@@ -374,6 +388,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
           <div className={`heartbeat ${heartbeatAge > 180 ? 'heartbeat--warn' : ''}`}><i />{heartbeatAge > 180 ? '监控任务延迟' : '自动化运行中'}</div>
           <IconButton label={refreshingAll ? '正在强制刷新全部实例' : '强制刷新全部实例'} disabled={refreshingAll} onClick={() => void refreshAll()}>{refreshingAll ? <LoaderCircle className="spin" size={18} /> : <RefreshCw size={18} />}</IconButton>
           <ThemeMenu />
+          <IconButton label="调度与联动" title="CDT-Pilot 流量池 / DDNS / Komari" onClick={() => { setMobileMenu(false); onPilot() }}><Zap size={18} /></IconButton>
           <IconButton label="设置" onClick={openSettings}><Settings size={18} /></IconButton>
           <IconButton label="管理员" title="管理员设置" onClick={openAdmin}><UserCog size={18} /></IconButton>
           <IconButton label="退出" onClick={leave}><LogOut size={18} /></IconButton>

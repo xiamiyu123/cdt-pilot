@@ -93,6 +93,7 @@ type Config struct {
 	EnableScheduleMail bool               `json:"enable_schedule_notification"`
 	ShutdownMode       string             `json:"shutdown_mode"`
 	ThresholdAction    string             `json:"threshold_action"`
+	ContinuousFuse     *bool              `json:"continuous_fuse,omitempty"` // [cdt-pilot]
 	KeepAlive          bool               `json:"keep_alive"`
 	APIInterval        int                `json:"api_interval"`
 	EnableBilling      bool               `json:"enable_billing"`

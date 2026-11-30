@@ -37,9 +37,9 @@ func TestBssEndpoints(t *testing.T) {
 
 func TestTrafficResponseAggregation(t *testing.T) {
 	result := map[string]any{"TrafficDetails": []any{
-		map[string]any{"BusinessRegionId": "cn-hangzhou", "Traffic": float64(1024 * 1024 * 1024)},
-		map[string]any{"BusinessRegionId": "cn-beijing", "Traffic": float64(2 * 1024 * 1024 * 1024)},
-		map[string]any{"BusinessRegionId": "cn-hongkong", "Traffic": float64(4 * 1024 * 1024 * 1024)},
+		map[string]any{"BusinessRegionId": "cn-hangzhou", "Traffic": float64(1_000_000_000)},
+		map[string]any{"BusinessRegionId": "cn-beijing", "Traffic": float64(2_000_000_000)},
+		map[string]any{"BusinessRegionId": "cn-hongkong", "Traffic": float64(4_000_000_000)},
 	}}
 	traffic, err := trafficFromResponse(result, "china")
 	if err != nil || traffic != 3 {
@@ -88,7 +88,7 @@ func TestGetTrafficRetriesEmptyTrafficDetails(t *testing.T) {
 		calls++
 		body := `{"TrafficDetails":[]}`
 		if calls == 2 {
-			body = `{"TrafficDetails":[{"BusinessRegionId":"cn-hongkong","Traffic":1073741824}]}`
+			body = `{"TrafficDetails":[{"BusinessRegionId":"cn-hongkong","Traffic":1000000000}]}`
 		}
 		return &http.Response{
 			StatusCode: http.StatusOK,

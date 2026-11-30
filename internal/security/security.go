@@ -123,8 +123,9 @@ func hashPassword(password string) (string, error) {
 
 func VerifyPassword(encoded, password string) bool {
 	parts := strings.Split(encoded, "$")
+	// [cdt-pilot] Disallow legacy plaintext password fallback; require Argon2id.
 	if len(parts) != 6 || parts[1] != "argon2id" {
-		return subtle.ConstantTimeCompare([]byte(encoded), []byte(password)) == 1
+		return false
 	}
 	var memory, iterations uint32
 	var parallelism uint8

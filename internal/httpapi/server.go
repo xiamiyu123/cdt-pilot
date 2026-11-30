@@ -23,6 +23,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/engine"
+	"github.com/wang4386/CDT-Monitor/internal/pilot" // [cdt-pilot]
 	"github.com/wang4386/CDT-Monitor/internal/scheduler"
 	"github.com/wang4386/CDT-Monitor/internal/security"
 	"github.com/wang4386/CDT-Monitor/internal/store"
@@ -41,6 +42,7 @@ const principalKey contextKey = "principal"
 type Server struct {
 	store    *store.Store
 	engine   *engine.Engine
+	pilot    *pilot.Service // [cdt-pilot]
 	logger   *slog.Logger
 	assets   fs.FS
 	handler  http.Handler
@@ -110,6 +112,7 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	mux.Handle("POST /api/v1/api-keys", s.require("admin", http.HandlerFunc(s.createAPIKey)))
 	mux.Handle("DELETE /api/v1/api-keys/{id}", s.require("admin", http.HandlerFunc(s.revokeAPIKey)))
 	mux.HandleFunc("GET /monitor.php", s.legacyMonitor)
+	s.registerPilotRoutes(mux) // [cdt-pilot]
 	mux.Handle("/", s.staticHandler())
 	s.handler = s.securityHeaders(s.recover(mux))
 	return s
@@ -442,9 +445,12 @@ func requestOrigin(r *http.Request) string {
 	if requestSecure(r) {
 		scheme = "https"
 	}
-	host := r.Header.Get("X-Forwarded-Host")
-	if host == "" {
-		host = r.Host
+	host := r.Host
+	// [cdt-pilot] Only trust X-Forwarded-Host from trusted loopback/proxy peers.
+	if isTrustedProxy(r.RemoteAddr) {
+		if forwardedHost := r.Header.Get("X-Forwarded-Host"); forwardedHost != "" {
+			host = forwardedHost
+		}
 	}
 	if strings.Contains(host, ",") {
 		host = strings.TrimSpace(strings.Split(host, ",")[0])
@@ -793,7 +799,7 @@ func (s *Server) require(scope string, next http.Handler) http.Handler {
 			writeError(w, http.StatusForbidden, "forbidden", "API Key 权限不足")
 			return
 		}
-		if p.admin && r.Method != http.MethodGet && r.Method != http.MethodHead && !validCSRF(r) {
+		if p.admin && !p.apiKey && r.Method != http.MethodGet && r.Method != http.MethodHead && !validCSRF(r) {
 			writeError(w, http.StatusForbidden, "csrf_failed", "CSRF 校验失败")
 			return
 		}
@@ -802,6 +808,10 @@ func (s *Server) require(scope string, next http.Handler) http.Handler {
 }
 
 func (s *Server) authenticate(r *http.Request) (principal, error) {
+	// [cdt-pilot] Allow Komari native plugin loopback requests authenticated by X-Plugin-Token.
+	if p, ok := authenticatePluginToken(r); ok {
+		return p, nil
+	}
 	token := bearerToken(r)
 	if token != "" {
 		scopes, err := s.store.ValidateAPIKey(r.Context(), token)
@@ -852,7 +862,8 @@ func validCSRF(r *http.Request) bool {
 }
 
 func requestSecure(r *http.Request) bool {
-	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	// [cdt-pilot] Only trust X-Forwarded-Proto from trusted loopback/proxy peers.
+	return r.TLS != nil || (isTrustedProxy(r.RemoteAddr) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
 }
 
 func newCSRFToken() string {
@@ -885,10 +896,11 @@ func (s *Server) staticHandler() http.Handler {
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
+		// [cdt-pilot] Allow same-origin framing so Komari native Admin iframe works securely.
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://a.favicon.im; connect-src 'self' https://api.github.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://a.favicon.im; connect-src 'self' https://api.github.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -922,8 +934,11 @@ func (s *Server) allowRate(key string, max int, window time.Duration) bool {
 }
 
 func clientIP(r *http.Request) string {
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		return strings.TrimSpace(strings.Split(forwarded, ",")[0])
+	// [cdt-pilot] Only trust X-Forwarded-For from trusted loopback/proxy peers.
+	if isTrustedProxy(r.RemoteAddr) {
+		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+			return strings.TrimSpace(strings.Split(forwarded, ",")[0])
+		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil {

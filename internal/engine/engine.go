@@ -469,6 +469,16 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			})
 			_ = e.store.AddOutbox(ctx, event, notify.EnabledChannels(config))
 			_ = e.store.AddLog(ctx, "warning", event.Summary)
+		} else if (config.ContinuousFuse == nil || *config.ContinuousFuse) && config.ThresholdAction == "stop_and_notify" && status != domain.StatusStopped && status != domain.StatusStopping {
+			// [cdt-pilot] Continuous fuse: re-stop over-threshold instance if started while still over limit.
+			effectiveShutdownMode := resolveShutdownMode(account, config)
+			if err = e.provider.ControlInstance(ctx, account, secret, "stop", effectiveShutdownMode); err != nil {
+				return "", err
+			}
+			status = domain.StatusStopping
+			_ = e.store.UpdateRuntime(ctx, account.ID, traffic, status, time.Now().UTC())
+			actions = append(actions, "continuous_fuse_stop")
+			_ = e.store.AddLog(ctx, "warning", fmt.Sprintf("持续熔断保护：账号 %s 流量仍超阈值 (%.2f%%)，已再次发送停机指令。", masked(account.AccessKeyID), percentage))
 		}
 	}
 

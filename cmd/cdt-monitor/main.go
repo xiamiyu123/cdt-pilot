@@ -20,6 +20,7 @@ import (
 	"github.com/wang4386/CDT-Monitor/internal/engine"
 	"github.com/wang4386/CDT-Monitor/internal/httpapi"
 	"github.com/wang4386/CDT-Monitor/internal/notify"
+	"github.com/wang4386/CDT-Monitor/internal/pilot" // [cdt-pilot]
 	"github.com/wang4386/CDT-Monitor/internal/store"
 	"github.com/wang4386/CDT-Monitor/internal/web"
 )
@@ -72,9 +73,11 @@ func main() {
 	provider := aliyun.NewClient()
 	notifier := notify.New()
 	eng := engine.New(st, provider, notifier, logger, *workers)
+	pilotSvc := pilot.NewService(st, provider, logger) // [cdt-pilot]
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	eng.Start(ctx)
+	pilotSvc.Start(ctx) // [cdt-pilot]
 
 	if command == "run-once" {
 		if err = eng.RunOnce(ctx); err != nil {
@@ -98,6 +101,7 @@ func main() {
 	}
 
 	api := httpapi.New(st, eng, web.FS(), logger, httpapi.BuildInfo{Version: version, Commit: commit, BuiltAt: builtAt})
+	api.SetPilotService(pilotSvc) // [cdt-pilot]
 	server := &http.Server{
 		Addr: *listen, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20,

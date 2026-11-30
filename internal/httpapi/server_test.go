@@ -59,6 +59,7 @@ func TestBeginPasskeyLoginIncludesRegisteredCredentialIDs(t *testing.T) {
 
 	server := &Server{store: st, limits: make(map[string]*rateWindow), passkeys: make(map[string]passkeySession)}
 	request := httptest.NewRequest(http.MethodPost, "http://monitor.example.com/api/v1/auth/passkeys/begin", strings.NewReader(`{}`))
+	request.RemoteAddr = "127.0.0.1:12345"
 	request.Header.Set("X-Forwarded-Proto", "https")
 	response := httptest.NewRecorder()
 	server.beginPasskeyLogin(response, request)
@@ -96,6 +97,7 @@ func TestBeginPasskeyLoginRejectsEmptyCredentialList(t *testing.T) {
 	defer st.Close()
 	server := &Server{store: st, limits: make(map[string]*rateWindow), passkeys: make(map[string]passkeySession)}
 	request := httptest.NewRequest(http.MethodPost, "http://monitor.example.com/api/v1/auth/passkeys/begin", strings.NewReader(`{}`))
+	request.RemoteAddr = "127.0.0.1:12345"
 	request.Header.Set("X-Forwarded-Proto", "https")
 	response := httptest.NewRecorder()
 	server.beginPasskeyLogin(response, request)

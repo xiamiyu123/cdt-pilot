@@ -185,6 +185,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.migrateLegacyStats(ctx); err != nil {
 		return err
 	}
+	// [cdt-pilot] Apply isolated pilot tables (pools, DDNS records, Komari bindings).
+	if err := s.migratePilot(ctx); err != nil {
+		return fmt.Errorf("apply pilot schema: %w", err)
+	}
 	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, unixepoch())`)
 	return err
 }
@@ -311,6 +315,21 @@ func (s *Store) migratePlaintextSecrets(ctx context.Context) error {
 				return err
 			}
 		}
+		// [cdt-pilot] Upgrade any legacy plaintext admin_password to Argon2id during startup migration.
+		var adminPass string
+		if passErr := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='admin_password'`).Scan(&adminPass); passErr == nil && adminPass != "" && len(adminPass) > 0 && !isArgon2Hash(adminPass) {
+			hashed, hashErr := security.HashLegacyPassword(adminPass)
+			if hashErr != nil {
+				return hashErr
+			}
+			if _, execErr := tx.ExecContext(ctx, `UPDATE settings SET value=? WHERE key='admin_password'`, hashed); execErr != nil {
+				return execErr
+			}
+		}
 		return nil
 	})
+}
+
+func isArgon2Hash(v string) bool {
+	return len(v) > 10 && v[:10] == "$argon2id$"
 }

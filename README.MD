@@ -1,4 +1,60 @@
-# CDT Monitor
+# CDT-Pilot
+
+> **基于 [`wang4386/CDT-Monitor`](https://github.com/wang4386/CDT-Monitor) 的开源增强分支（MIT License）**  
+> 在完整保留独立 Go 单二进制面板的基础上，新增 **多账号流量池自动轮替（接力耗尽 / 流量均衡 / 联合换班）**、**Cloudflare DDNS 自动切流（含可选 TCP 探活）**、**防超额安全加固** 以及 **Komari v1.6+ 原生融合插件**。
+>
+> 开源版权与上游致谢详见 [`NOTICE.md`](NOTICE.md)（融合借鉴了 `CDT-Monitor`、`BeacherZ/cdt-management` 与 `komari-monitor/komari`）。
+
+## CDT-Pilot 新增核心特性
+
+1. **多账号流量池编排（接力 / 均衡 / 换班）**
+   - **接力耗尽（`relay`）**：同一时刻仅保留 1 台在线，平时不频繁切 IP，当班机触达流量阈值或抢占式连续拉起失败（默认 3 次）时自动无缝切换至下一位成员。
+   - **流量均衡（`balance`）**：按整点周期（`1 / 3 / 6 / 12 / 24h`）比对全组累计流量，当班比最低用量成员超出差值阈值时自动切流，让多账号 200GB 免费额度同步消耗。
+   - **联合换班（`shift`）**：支持「一天一轮（按工时）」与「一月一轮（按天数）」排班自动交接；支持中国站与国际站账号混编。
+   - **统一原子交接 & 全局熔断**：严格按 `StartInstance(接替机) → 确认 Running + 公网 IP → 可选 TCP 端口探活 → 更新 Cloudflare DDNS → StopInstance(旧机)` 顺序执行；全组超限时自动全局停机熔断，月初流量重置后自动恢复。
+2. **Cloudflare DDNS 自动切流**
+   - 支持 `A`（IPv4）与 `AAAA`（IPv6），支持将多条域名记录绑定到单个实例或流量池。
+   - 支持自定义 TTL、`proxied` 开关与**切流前 TCP 端口就绪探活**；Cloudflare API Token 使用 AES-256-GCM 加密落盘，绝不回传明文。
+3. **防超额与接口安全加固**
+   - 流量计量采用保守的**十进制 GB（`bytes / 1e9`）**，默认停机模式为 **`StopCharging`（节省停机）**。
+   - 新增可开关的**持续熔断保护（`continuous_fuse`，默认开启）**：超限后若误操作开机，巡检会自动再次停机，杜绝意外扣费。
+   - 抢占式实例仅做 `StartInstance` 拉起与池内故障转移，**绝不自动调用 `RunInstances` 购买或重建实例**。
+   - 严格要求 Argon2id 密码哈希（移除明文回退）；仅信任回环地址或 `CDT_TRUSTED_PROXIES` 显式配置的代理转发头。
+4. **Komari v1.6+ 原生融合插件（`komari-plugin/`）**
+   - **独立面板优先 + Komari 无缝联动**：既可作为独立 HTTPS 控制台（如 `https://cdt.example.com`）运行，也可通过原生插件挂载到 Komari Admin 侧边栏（`X-Plugin-Token` 回环免二次登录）。
+   - **公开状态页 100% 原生视觉**：不向 Komari 公开页面注入外来 HTML，而是调用 Komari 原生 `admin:calibrateClientTraffic`（及可选月限额同步），用阿里云 CDT 官方精确流量校准绑定节点的原生流量进度条。
+
+### 快速构建与测试
+
+```bash
+# 运行四层完整测试（Go -race 单测 + Komari 插件契约/运行测试 + 前端构建 + arm64/amd64 交叉编译）
+./scripts/test-all.sh
+```
+
+构建产物位于 `dist/`：
+- `dist/cdt-pilot-linux-arm64` / `dist/cdt-pilot-linux-amd64`：自包含单二进制（内嵌前端与纯 Go SQLite）
+- `dist/cdt-pilot-komari-plugin.zip`：Komari 原生插件包（解压至 `/opt/komari/data/plugin/cdt-pilot/` 或在 Komari 后台上传安装）
+
+### 借鉴与致谢（Acknowledgements）
+
+本项目采用 **MIT License** 开源，以下游 Fork 形态站在以下优秀开源项目（均为 MIT 协议）的肩膀上构建，完整版权声明见 [`NOTICE.md`](NOTICE.md)：
+
+- [**wang4386/CDT-Monitor**](https://github.com/wang4386/CDT-Monitor)：本项目直接基于其 Go + SQLite + React 单二进制底座与完整提交历史演进，复用其阿里云无 SDK OpenAPI 签名、AES-256-GCM 凭据加密、历史流量图表、账单缓存与异步通知队列。
+- [**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)：多账号流量池调度设计（接力耗尽、整点差值流量均衡、按时/按天联合换班、先起后停原子交接、连续失败故障转移、全局熔断与 Cloudflare DDNS 联动）深度参考自其 `v1.8.6` 实战规则。
+- [**komari-monitor/komari**](https://github.com/komari-monitor/komari)：原生插件规范（`komari-plugin.json`、`server.route`、`pages`）与官方流量条校准接口（`admin:calibrateClientTraffic`）对接目标。
+
+### 跟进上游 `CDT-Monitor` 更新
+
+本仓库保留完整上游 Git 历史并将新增逻辑隔离在 `internal/pool/`、`internal/ddns/`、`internal/komari/`、`internal/pilot/`、`komari-plugin/` 与 `web/src/PilotModal.tsx` 中，可直接拉取上游更新：
+
+```bash
+git remote add upstream https://github.com/wang4386/CDT-Monitor.git
+git fetch upstream && git merge upstream/main
+```
+
+---
+
+## 原版 CDT Monitor 基础能力与部署说明
 
 CDT Monitor 是一个用于阿里云 CDT 流量监控、ECS 实例自动化控制和费用观察的轻量级单机控制台。HTTP 服务、定时调度器、并发 Worker、SQLite、API 和前端静态资源全部集成在一个 Go 进程中，适合通过 Docker 或独立二进制快速部署。
 

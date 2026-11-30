@@ -82,11 +82,13 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 	if apiInterval < minAPIIntervalSeconds {
 		apiInterval = minAPIIntervalSeconds
 	}
+	continuousFuse := boolSetting(settings, "continuous_fuse", true) // [cdt-pilot]
 	config := domain.Config{
 		TrafficThreshold:   intSetting(settings, "traffic_threshold", 95),
 		EnableScheduleMail: boolSetting(settings, "enable_schedule_email", false),
-		ShutdownMode:       valueOr(settings, "shutdown_mode", "KeepCharging"),
+		ShutdownMode:       valueOr(settings, "shutdown_mode", "StopCharging"), // [cdt-pilot] default StopCharging
 		ThresholdAction:    valueOr(settings, "threshold_action", "stop_and_notify"),
+		ContinuousFuse:     &continuousFuse, // [cdt-pilot]
 		KeepAlive:          boolSetting(settings, "keep_alive", false),
 		APIInterval:        apiInterval,
 		EnableBilling:      boolSetting(settings, "enable_billing", false),
@@ -203,6 +205,7 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			"enable_schedule_email":  strconv.FormatBool(config.EnableScheduleMail),
 			"shutdown_mode":          config.ShutdownMode,
 			"threshold_action":       config.ThresholdAction,
+			"continuous_fuse":        strconv.FormatBool(config.ContinuousFuse == nil || *config.ContinuousFuse), // [cdt-pilot]
 			"keep_alive":             strconv.FormatBool(config.KeepAlive),
 			"api_interval":           strconv.Itoa(config.APIInterval),
 			"enable_billing":         strconv.FormatBool(config.EnableBilling),
