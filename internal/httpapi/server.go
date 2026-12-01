@@ -983,7 +983,7 @@ func applyConfigDefaults(config *domain.Config) {
 		config.ThresholdAction = "stop_and_notify"
 	}
 	if config.APIInterval == 0 {
-		config.APIInterval = 600
+		config.APIInterval = 60 // [cdt-pilot]
 	}
 	if config.Timezone == "" {
 		config.Timezone = "Asia/Shanghai"

@@ -78,7 +78,7 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 	if accounts == nil {
 		accounts = []domain.Account{}
 	}
-	apiInterval := intSetting(settings, "api_interval", 600)
+	apiInterval := intSetting(settings, "api_interval", 60) // [cdt-pilot]
 	if apiInterval < minAPIIntervalSeconds {
 		apiInterval = minAPIIntervalSeconds
 	}

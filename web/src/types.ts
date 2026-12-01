@@ -109,7 +109,7 @@ export const defaultConfig = (): Config => ({
   threshold_action: 'stop_and_notify',
   continuous_fuse: true, // [cdt-pilot]
   keep_alive: false,
-  api_interval: 600,
+  api_interval: 60, // [cdt-pilot]
   enable_billing: false,
   timezone: 'Asia/Shanghai',
   enable_daily_report: false,
