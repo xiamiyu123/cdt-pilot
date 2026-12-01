@@ -238,7 +238,12 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			values["continuous_fuse"] = "true"
 		}
 		for key, value := range values {
-			if err := putSettingTx(ctx, tx, key, value); err != nil {
+			// [cdt-pilot] Preserve pre-existing CLI/runtime settings when initial web setup runs later.
+			if setup {
+				if err := putSettingIfAbsentTx(ctx, tx, key, value); err != nil {
+					return err
+				}
+			} else if err := putSettingTx(ctx, tx, key, value); err != nil {
 				return err
 			}
 		}
@@ -256,12 +261,16 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			if err != nil {
 				return err
 			}
-			if err = putSettingTx(ctx, tx, key, encrypted); err != nil {
+			if setup {
+				if err = putSettingIfAbsentTx(ctx, tx, key, encrypted); err != nil {
+					return err
+				}
+			} else if err = putSettingTx(ctx, tx, key, encrypted); err != nil {
 				return err
 			}
 		}
 
-		if err := saveAccountsTx(ctx, tx, s, config.Accounts); err != nil {
+		if err := saveAccountsTx(ctx, tx, s, config.Accounts, setup); err != nil {
 			return err
 		}
 		return nil
@@ -285,6 +294,12 @@ func putSettingTx(ctx context.Context, tx *sql.Tx, key, value string) error {
 	return err
 }
 
+// [cdt-pilot] Only insert default settings during initial setup if no value was pre-configured (e.g. via CLI).
+func putSettingIfAbsentTx(ctx context.Context, tx *sql.Tx, key, value string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING`, key, value)
+	return err
+}
+
 func nullBoolInt(value *bool) any {
 	if value == nil {
 		return nil
@@ -295,7 +310,7 @@ func nullBoolInt(value *bool) any {
 	return 0
 }
 
-func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain.Account) error {
+func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain.Account, preserveExisting bool) error {
 	activeRows, err := tx.QueryContext(ctx, `SELECT id, access_key_id, region_id, instance_id, public_ip, public_ipv6, ip_updated_at, access_key_secret FROM accounts WHERE deleted_at=0`)
 	if err != nil {
 		return err
@@ -408,6 +423,9 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 			}
 			kept[id] = true
 		}
+	}
+	if preserveExisting { // [cdt-pilot] initial setup must never delete pre-existing accounts
+		return nil
 	}
 	if len(accounts) == 0 {
 		_, err = tx.ExecContext(ctx, `UPDATE accounts SET deleted_at=unixepoch() WHERE deleted_at=0`)

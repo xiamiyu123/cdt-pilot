@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,6 +28,7 @@ type Options struct {
 	EnvFile     string
 	JSON        bool
 	HTTPClient  *http.Client
+	Stdin       io.Reader
 	Stdout      io.Writer
 	Stderr      io.Writer
 }
@@ -36,6 +39,7 @@ type Client struct {
 	apiKey      string
 	jsonOut     bool
 	httpClient  *http.Client
+	in          io.Reader
 	out         io.Writer
 	errOut      io.Writer
 }
@@ -45,6 +49,9 @@ func Run(ctx context.Context, args []string, opts ...Options) error {
 	var o Options
 	if len(opts) > 0 {
 		o = opts[0]
+	}
+	if o.Stdin == nil {
+		o.Stdin = os.Stdin
 	}
 	if o.Stdout == nil {
 		o.Stdout = os.Stdout
@@ -114,6 +121,7 @@ func Run(ctx context.Context, args []string, opts ...Options) error {
 		apiKey:      apiKey,
 		jsonOut:     *jsonFlag,
 		httpClient:  o.HTTPClient,
+		in:          o.Stdin,
 		out:         o.Stdout,
 		errOut:      o.Stderr,
 	}
@@ -127,6 +135,8 @@ func Run(ctx context.Context, args []string, opts ...Options) error {
 	switch rest[0] {
 	case "status":
 		return c.cmdStatus(ctx, rest[1:])
+	case "setup", "init":
+		return c.cmdSetup(ctx, rest[1:])
 	case "config":
 		return c.cmdConfig(ctx, rest[1:])
 	case "account", "accounts":
@@ -153,6 +163,8 @@ func (c *Client) printUsage() {
 
 Commands:
   status                         Show all accounts, CDT traffic usage, status & public IPs
+  setup    status | --password ... | --password-stdin | --generate
+                                 Check or complete initial admin password setup
   config   get | set             Read or update global monitor/fuse/schedule settings
   account  list|add|delete|start|stop|refresh
   pool     list|create|eval|delete
@@ -268,7 +280,135 @@ func (c *Client) cmdStatus(ctx context.Context, _ []string) error {
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%.2f/%.0f\t%.1f%%%s\t%s\n",
 			a.ID, dashIfEmpty(a.Remark), a.Region, a.InstanceStatus, a.FlowUsed, a.FlowTotal, a.Percentage, mark, dashIfEmpty(a.PublicIP))
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	var initResp struct {
+		Initialized bool `json:"initialized"`
+	}
+	if _, initErr := c.doJSON(ctx, http.MethodGet, "/api/v1/system/init-status", nil, &initResp); initErr == nil && !initResp.Initialized {
+		fmt.Fprintln(c.errOut, `Hint: Web admin password is not initialized yet. Run "cdt-pilot ctl setup --password <pwd>" (or "--generate") to initialize.`)
+	}
+	return nil
+}
+
+// --- setup ---
+
+func (c *Client) cmdSetup(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "status" {
+		var resp struct {
+			Initialized bool `json:"initialized"`
+		}
+		raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/system/init-status", nil, &resp)
+		if err != nil {
+			return err
+		}
+		if c.jsonOut {
+			return c.printRawJSON(raw)
+		}
+		fmt.Fprintf(c.out, "initialized: %t\n", resp.Initialized)
+		return nil
+	}
+
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	fs.SetOutput(c.errOut)
+	passwordFlag := fs.String("password", "", "Administrator password (>=10 chars)")
+	passwordStdin := fs.Bool("password-stdin", false, "Read administrator password from stdin")
+	generate := fs.Bool("generate", false, "Generate a random 20-character administrator password")
+	threshold := fs.Int("threshold", 0, "Optional traffic threshold percentage (1-100)")
+	apiInterval := fs.Int("api-interval", 0, "Optional API poll interval seconds (>=30)")
+	shutdownMode := fs.String("shutdown-mode", "", "Optional shutdown mode: StopCharging or KeepCharging")
+	tz := fs.String("timezone", "", "Optional timezone e.g. Asia/Shanghai")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	sources := 0
+	if *passwordFlag != "" {
+		sources++
+	}
+	if *passwordStdin {
+		sources++
+	}
+	if *generate {
+		sources++
+	}
+	if sources == 0 {
+		return errors.New("one of --password, --password-stdin, or --generate is required (or use: setup status)")
+	}
+	if sources > 1 {
+		return errors.New("--password, --password-stdin, and --generate are mutually exclusive")
+	}
+
+	password := *passwordFlag
+	generated := false
+	if *passwordStdin {
+		line, err := bufio.NewReader(c.in).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("read password from stdin: %w", err)
+		}
+		password = strings.TrimRight(line, "\r\n")
+	} else if *generate {
+		var err error
+		password, err = generateRandomPassword(20)
+		if err != nil {
+			return err
+		}
+		generated = true
+	}
+	if len(password) < 10 {
+		return errors.New("administrator password must be at least 10 characters")
+	}
+
+	payload := map[string]any{
+		"admin_password": password,
+	}
+	if *threshold > 0 {
+		payload["traffic_threshold"] = *threshold
+	}
+	if *apiInterval >= 30 {
+		payload["api_interval"] = *apiInterval
+	}
+	if strings.TrimSpace(*shutdownMode) != "" {
+		payload["shutdown_mode"] = strings.TrimSpace(*shutdownMode)
+	}
+	if strings.TrimSpace(*tz) != "" {
+		payload["timezone"] = strings.TrimSpace(*tz)
+	}
+
+	raw, err := c.doJSON(ctx, http.MethodPost, "/api/v1/setup", payload, nil)
+	if err != nil {
+		return err
+	}
+	if c.jsonOut {
+		if generated {
+			var parsed map[string]any
+			if json.Unmarshal(raw, &parsed) == nil && parsed != nil {
+				parsed["generated_password"] = password
+				return c.printJSONVal(parsed)
+			}
+		}
+		return c.printRawJSON(raw)
+	}
+	fmt.Fprintln(c.out, "System initialized.")
+	if generated {
+		fmt.Fprintf(c.out, "Generated admin password: %s\n", password)
+	}
+	return nil
+}
+
+func generateRandomPassword(length int) (string, error) {
+	const charset = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_"
+	maxIdx := big.NewInt(int64(len(charset)))
+	out := make([]byte, length)
+	for i := range out {
+		n, err := rand.Int(rand.Reader, maxIdx)
+		if err != nil {
+			return "", err
+		}
+		out[i] = charset[n.Int64()]
+	}
+	return string(out), nil
 }
 
 // --- config ---
