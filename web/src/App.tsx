@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom'
 import {
 	  Activity, AlertTriangle, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
-	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin,
+	  Globe2, History as HistoryIcon, Info, KeyRound, Layers, Link2, LoaderCircle, LockKeyhole, LogOut, MapPin,
   Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck,
   Trash2, UserCog, Webhook, X, Zap,
 } from 'lucide-react'
@@ -48,9 +48,6 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([])
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [adminOpen, setAdminOpen] = useState(false)
-  const [pilotOpen, setPilotOpen] = useState(false) // [cdt-pilot]
-  const [pilotTab, setPilotTab] = useState<'pools' | 'ddns' | 'komari'>('pools') // [cdt-pilot]
-  const [enabledExtensions, setEnabledExtensions] = useState<string[]>([]) // [cdt-pilot]
   const [viaPlugin, setViaPlugin] = useState(false) // [cdt-pilot]
   const [historyAccount, setHistoryAccount] = useState<AccountSummary | null>(null)
 
@@ -60,23 +57,15 @@ export default function App() {
     window.setTimeout(() => setToasts((current) => current.filter((item) => item.id !== id)), 4000)
   }, [])
 
-  const syncEnabledExtensions = useCallback((list: ExtensionStatus[]) => {
-    const active = list.filter((ext) => ext.enabled).map((ext) => ext.id)
-    setEnabledExtensions(active)
-    setPilotTab((current) => (active.includes(current) ? current : ((active[0] as 'pools' | 'ddns' | 'komari' | undefined) ?? 'pools')))
-  }, [])
-
   const loadDashboard = useCallback(async () => {
-    const [nextStatus, nextConfig, extRes] = await Promise.all([
+    const [nextStatus, nextConfig] = await Promise.all([
       api<StatusResponse>('/api/v1/status'),
       api<Config>('/api/v1/config'),
-      api<{ extensions: ExtensionStatus[] }>('/api/v1/extensions').catch(() => null),
     ])
     setStatus(nextStatus)
     setConfig(nextConfig)
-    if (extRes?.extensions) syncEnabledExtensions(extRes.extensions)
     setPhase('dashboard')
-  }, [syncEnabledExtensions])
+  }, [])
 
   const refreshStatus = useCallback(async (fresh = false) => {
     try {
@@ -129,12 +118,6 @@ export default function App() {
         onRefresh={refreshStatus}
         onSettings={() => setSettingsOpen(true)}
         onAdmin={() => setAdminOpen(true)}
-        onPilot={() => {
-          const first = enabledExtensions[0]
-          if (first === 'pools' || first === 'ddns' || first === 'komari') setPilotTab(first)
-          setPilotOpen(true)
-        }}
-        showPilot={enabledExtensions.length > 0}
         onHistory={setHistoryAccount}
         onConfigChange={setConfig}
         notify={notify}
@@ -152,26 +135,9 @@ export default function App() {
           onClose={() => setSettingsOpen(false)}
           onSaved={(next) => { setConfig(next); setSettingsOpen(false); void refreshStatus(true) }}
           notify={notify}
-          onExtensionsChange={syncEnabledExtensions}
-          onOpenExtension={(id) => {
-            setSettingsOpen(false)
-            setPilotTab(id)
-            setPilotOpen(true)
-          }}
         />
       )}
       {adminOpen && <AdminSettingsPanel onClose={() => setAdminOpen(false)} notify={notify} />}
-      {pilotOpen && config && enabledExtensions.length > 0 && (
-        <Suspense fallback={null}>
-          <PilotModal
-            accounts={config.accounts}
-            initialTab={pilotTab}
-            enabledExtensions={enabledExtensions}
-            onClose={() => setPilotOpen(false)}
-            notify={notify}
-          />
-        </Suspense>
-      )}
       {historyAccount && <HistoryModal account={historyAccount} onClose={() => setHistoryAccount(null)} />}
       <ToastStack items={toasts} />
     </>
@@ -319,8 +285,8 @@ function Login({ onComplete }: { onComplete: () => Promise<void> }) {
   )
 }
 
-function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onPilot, showPilot, onHistory, onConfigChange, notify, onLogout }: {
-  status: StatusResponse; config: Config; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: () => void; onAdmin: () => void; onPilot: () => void; showPilot: boolean; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
+function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, onConfigChange, notify, onLogout }: {
+  status: StatusResponse; config: Config; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: () => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
 }) {
   const [configuringAccount, setConfiguringAccount] = useState<Account | null>(null)
 	const [ipSelection, setIPSelection] = useState<{ account: AccountSummary; anchor: HTMLElement } | null>(null)
@@ -420,7 +386,6 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onPilot, sh
           <div className={`heartbeat ${heartbeatAge > 180 ? 'heartbeat--warn' : ''}`}><i />{heartbeatAge > 180 ? '监控任务延迟' : '自动化运行中'}</div>
           <IconButton label={refreshingAll ? '正在强制刷新全部实例' : '强制刷新全部实例'} disabled={refreshingAll} onClick={() => void refreshAll()}>{refreshingAll ? <LoaderCircle className="spin" size={18} /> : <RefreshCw size={18} />}</IconButton>
           <ThemeMenu />
-          {showPilot && <IconButton label="调度与联动" title="CDT-Pilot 流量池 / DDNS / Komari" onClick={() => { setMobileMenu(false); onPilot() }}><Zap size={18} /></IconButton>}
           <IconButton label="设置" onClick={openSettings}><Settings size={18} /></IconButton>
           <IconButton label="管理员" title="管理员设置" onClick={openAdmin}><UserCog size={18} /></IconButton>
           <IconButton label="退出" onClick={leave}><LogOut size={18} /></IconButton>
@@ -675,12 +640,30 @@ function InstanceSettingsModal({
   )
 }
 
-function SettingsPanel({ initial, onClose, onSaved, notify, onExtensionsChange, onOpenExtension }: {
-  initial: Config; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onExtensionsChange: (list: ExtensionStatus[]) => void; onOpenExtension: (id: 'pools' | 'ddns' | 'komari') => void
+function SettingsPanel({ initial, onClose, onSaved, notify }: {
+  initial: Config; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void
 }) {
-  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'extensions' | 'logs' | 'about'>('general')
+  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'extensions' | 'pools' | 'ddns' | 'komari' | 'logs' | 'about'>('general')
   const [config, setConfig] = useState<Config>(() => structuredClone(initial))
   const [busy, setBusy] = useState(false)
+  const [enabledExtensions, setEnabledExtensions] = useState<string[]>([])
+
+  const syncEnabledExtensions = useCallback((list: ExtensionStatus[]) => {
+    const active = list.filter((ext) => ext.enabled).map((ext) => ext.id)
+    setEnabledExtensions(active)
+    setTab((current) => ((current === 'pools' || current === 'ddns' || current === 'komari') && !active.includes(current) ? 'extensions' : current))
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    void api<{ extensions: ExtensionStatus[] }>('/api/v1/extensions')
+      .then((res) => {
+        if (!cancelled) syncEnabledExtensions(res.extensions || [])
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [syncEnabledExtensions])
+
   const save = async () => {
     setBusy(true)
     try {
@@ -697,9 +680,21 @@ function SettingsPanel({ initial, onClose, onSaved, notify, onExtensionsChange, 
     } catch (error) { notify(error instanceof Error ? error.message : '保存失败', 'error') }
     finally { setBusy(false) }
   }
-  const tabs = [
-    ['general', <Settings />, '系统'], ['accounts', <Server />, '实例'], ['notify', <Bell />, '通知'], ['keys', <KeyRound />, 'API Key'], ['extensions', <Blocks />, '扩展'], ['logs', <FileClock />, '日志'], ['about', <Info />, '关于'],
-  ] as const
+  const hasPools = enabledExtensions.includes('pools')
+  const hasDDNS = enabledExtensions.includes('ddns')
+  const hasKomari = enabledExtensions.includes('komari')
+  const tabs: Array<readonly [typeof tab, ReactElement, string]> = [
+    ['general', <Settings />, '系统'],
+    ['accounts', <Server />, '实例'],
+    ['notify', <Bell />, '通知'],
+    ['keys', <KeyRound />, 'API Key'],
+    ['extensions', <Blocks />, '扩展'],
+    ...(hasPools ? [['pools', <Layers />, '流量池'] as const] : []),
+    ...(hasDDNS ? [['ddns', <Globe2 />, 'DDNS'] as const] : []),
+    ...(hasKomari ? [['komari', <Link2 />, 'Komari'] as const] : []),
+    ['logs', <FileClock />, '日志'],
+    ['about', <Info />, '关于'],
+  ]
   return (
     <div className="modal-layer" role="dialog" aria-modal="true" aria-label="系统设置">
       <div className="modal-scrim" onClick={onClose} />
@@ -711,7 +706,12 @@ function SettingsPanel({ initial, onClose, onSaved, notify, onExtensionsChange, 
           {tab === 'accounts' && <AccountSettings config={config} onChange={setConfig} />}
           {tab === 'notify' && <NotificationSettings config={config} onChange={setConfig} notify={notify} />}
           {tab === 'keys' && <APIKeySettings notify={notify} />}
-          {tab === 'extensions' && <ExtensionsSettings notify={notify} onStatusChange={onExtensionsChange} onOpenExtension={onOpenExtension} />}
+          {tab === 'extensions' && <ExtensionsSettings notify={notify} onStatusChange={syncEnabledExtensions} onOpenExtension={(id) => setTab(id)} />}
+          {(tab === 'pools' || tab === 'ddns' || tab === 'komari') && enabledExtensions.includes(tab) && (
+            <Suspense fallback={<div className="subtle-empty"><LoaderCircle className="spin" />加载扩展模块</div>}>
+              <PilotModal section={tab} accounts={initial.accounts} enabledExtensions={enabledExtensions} notify={notify} />
+            </Suspense>
+          )}
           {tab === 'logs' && <LogSettings notify={notify} />}
           {tab === 'about' && <AboutSettings notify={notify} />}
         </div>

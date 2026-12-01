@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { CSSProperties } from 'react'
-import { ArrowDown, ArrowUp, Globe2, KeyRound, Layers, Link2, Play, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Globe2, KeyRound, Layers, Link2, Play, Plus, RefreshCw, Save, Trash2 } from 'lucide-react'
 import { api } from './api'
 import type { Account } from './types'
 
@@ -113,35 +113,18 @@ function normalizePositions(members: PoolMember[]): PoolMember[] {
 }
 
 export default function PilotModal({
+  section,
   accounts,
-  initialTab,
-  enabledExtensions,
-  onClose,
+  enabledExtensions = [],
   notify,
 }: {
+  section: 'pools' | 'ddns' | 'komari'
   accounts: Account[]
-  initialTab?: 'pools' | 'ddns' | 'komari'
   enabledExtensions?: string[]
-  onClose: () => void
   notify: (message: string, tone?: ToastTone) => void
 }) {
-  const activeExts: Array<'pools' | 'ddns' | 'komari'> =
-    enabledExtensions && enabledExtensions.length > 0
-      ? enabledExtensions.filter((e): e is 'pools' | 'ddns' | 'komari' => e === 'pools' || e === 'ddns' || e === 'komari')
-      : ['pools', 'ddns', 'komari']
-  const hasPools = activeExts.includes('pools')
-  const hasDDNS = activeExts.includes('ddns')
-  const hasKomari = activeExts.includes('komari')
-
-  const resolveTab = useCallback((): 'pools' | 'ddns' | 'komari' => {
-    if (initialTab && activeExts.includes(initialTab)) return initialTab
-    return activeExts[0] ?? 'pools'
-  }, [initialTab, activeExts.join(',')])
-
-  const [tab, setTab] = useState<'pools' | 'ddns' | 'komari'>(resolveTab)
-  useEffect(() => {
-    setTab(resolveTab())
-  }, [resolveTab])
+  const hasPools = enabledExtensions.includes('pools')
+  const tab = section
 
   const [pools, setPools] = useState<Pool[]>([])
   const [ddnsList, setDdnsList] = useState<DDNSRecord[]>([])
@@ -164,22 +147,32 @@ export default function PilotModal({
 
   const loadAll = useCallback(async () => {
     try {
-      const [pRes, dRes, dCfg, kCfg, bRes] = await Promise.all([
-        hasPools ? api<{ pools: Pool[] }>('/api/v1/pilot/pools') : Promise.resolve({ pools: [] as Pool[] }),
-        hasDDNS ? api<{ records: DDNSRecord[] }>('/api/v1/pilot/ddns') : Promise.resolve({ records: [] as DDNSRecord[] }),
-        hasDDNS ? api<{ default_token_configured: boolean }>('/api/v1/extensions/ddns/config') : Promise.resolve({ default_token_configured: false }),
-        hasKomari ? api<KomariConfig>('/api/v1/pilot/komari/config') : Promise.resolve({ enabled: false, base_url: 'http://127.0.0.1:25774' } as KomariConfig),
-        hasKomari ? api<{ bindings: KomariBinding[] }>('/api/v1/pilot/komari/bindings') : Promise.resolve({ bindings: [] as KomariBinding[] }),
+      if (section === 'pools') {
+        const pRes = await api<{ pools: Pool[] }>('/api/v1/pilot/pools')
+        setPools(pRes.pools ?? [])
+        return
+      }
+      if (section === 'ddns') {
+        const [dRes, dCfg, pRes] = await Promise.all([
+          api<{ records: DDNSRecord[] }>('/api/v1/pilot/ddns'),
+          api<{ default_token_configured: boolean }>('/api/v1/extensions/ddns/config'),
+          hasPools ? api<{ pools: Pool[] }>('/api/v1/pilot/pools') : Promise.resolve({ pools: [] as Pool[] }),
+        ])
+        setDdnsList(dRes.records ?? [])
+        setDefaultTokenConfigured(Boolean(dCfg.default_token_configured))
+        setPools(pRes.pools ?? [])
+        return
+      }
+      const [kCfg, bRes] = await Promise.all([
+        api<KomariConfig>('/api/v1/pilot/komari/config'),
+        api<{ bindings: KomariBinding[] }>('/api/v1/pilot/komari/bindings'),
       ])
-      setPools(pRes.pools ?? [])
-      setDdnsList(dRes.records ?? [])
-      setDefaultTokenConfigured(Boolean(dCfg.default_token_configured))
       setKomariCfg(kCfg)
       setBindings(bRes.bindings ?? [])
     } catch (err) {
-      notify(err instanceof Error ? err.message : '加载 Pilot 配置失败', 'error')
+      notify(err instanceof Error ? err.message : '加载扩展配置失败', 'error')
     }
-  }, [hasPools, hasDDNS, hasKomari, notify])
+  }, [section, hasPools, notify])
 
   useEffect(() => {
     void loadAll()
@@ -331,38 +324,27 @@ export default function PilotModal({
     boxSizing: 'border-box',
   }
 
+  const headerMeta = {
+    pools: { icon: <Layers />, eyebrow: 'TRAFFIC POOLS', title: '多账号流量池轮换' },
+    ddns: { icon: <Globe2 />, eyebrow: 'CLOUDFLARE DDNS', title: '动态域名解析' },
+    komari: { icon: <Link2 />, eyebrow: 'KOMARI SYNC', title: 'Komari 节点校准' },
+  }[tab]
+
   return (
-    <div className="modal-layer" role="dialog" aria-modal="true" aria-label="CDT-Pilot 调度与联动">
-      <div className="modal-scrim" onClick={onClose} />
-      <section className="settings-panel">
-        <header>
+    <div className="settings-section">
+      <div className="section-title-row">
+        <div className="section-title">
+          <span>{headerMeta.icon}</span>
           <div>
-            <p className="eyebrow">CDT-PILOT ORCHESTRATION</p>
-            <h2>多账号轮替 · CF DDNS · Komari 融合</h2>
+            <p>{headerMeta.eyebrow}</p>
+            <h3>{headerMeta.title}</h3>
           </div>
-          <button className="icon-button" aria-label="关闭" onClick={onClose}><X size={18} /></button>
-        </header>
-
-        <nav className="settings-tabs">
-          {hasPools && (
-            <button className={tab === 'pools' ? 'active' : ''} onClick={() => setTab('pools')}>
-              <Layers size={16} />流量池轮替 ({pools.length})
-            </button>
-          )}
-          {hasDDNS && (
-            <button className={tab === 'ddns' ? 'active' : ''} onClick={() => setTab('ddns')}>
-              <Globe2 size={16} />Cloudflare DDNS ({ddnsList.length})
-            </button>
-          )}
-          {hasKomari && (
-            <button className={tab === 'komari' ? 'active' : ''} onClick={() => setTab('komari')}>
-              <Link2 size={16} />Komari 节点校准 ({bindings.length})
-            </button>
-          )}
-        </nav>
-
-        <div className="settings-content">
-          {tab === 'pools' && (
+        </div>
+        <button type="button" className="button button--secondary button--small" onClick={() => void loadAll()} disabled={busy}>
+          <RefreshCw size={14} />刷新
+        </button>
+      </div>
+      {tab === 'pools' && (
             <div style={{ display: 'grid', gap: 18 }}>
               <div className="glass-card" style={{ padding: 20 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
@@ -749,8 +731,6 @@ export default function PilotModal({
               ))}
             </div>
           )}
-        </div>
-      </section>
     </div>
   )
 }
