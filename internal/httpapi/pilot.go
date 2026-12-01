@@ -1,10 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/wang4386/CDT-Monitor/internal/ddns"
+	"github.com/wang4386/CDT-Monitor/internal/extensions"
 	"github.com/wang4386/CDT-Monitor/internal/komari"
 	"github.com/wang4386/CDT-Monitor/internal/pilot"
 	"github.com/wang4386/CDT-Monitor/internal/pool"
@@ -14,38 +17,93 @@ func (s *Server) SetPilotService(ps *pilot.Service) {
 	s.pilot = ps
 }
 
+func (s *Server) Extensions() *extensions.Manager {
+	return s.extensions
+}
+
 func (s *Server) registerPilotRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/pilot/session", s.pilotSession)
 
-	// Multi-account traffic pools
-	mux.Handle("GET /api/v1/pilot/pools", s.require("admin", http.HandlerFunc(s.pilotListPools)))
-	mux.Handle("POST /api/v1/pilot/pools", s.require("admin", http.HandlerFunc(s.pilotSavePool)))
-	mux.Handle("PUT /api/v1/pilot/pools/{id}", s.require("admin", http.HandlerFunc(s.pilotSavePool)))
-	mux.Handle("DELETE /api/v1/pilot/pools/{id}", s.require("admin", http.HandlerFunc(s.pilotDeletePool)))
-	mux.Handle("POST /api/v1/pilot/pools/{id}/evaluate", s.require("admin", http.HandlerFunc(s.pilotEvaluatePool)))
-	mux.Handle("POST /api/v1/pilot/pools/{id}/switch", s.require("admin", http.HandlerFunc(s.pilotSwitchPool)))
+	poolsExt := extensions.NewPilotModule(
+		extensions.Metadata{
+			ID:          "pools",
+			Name:        "多账号流量池轮换",
+			Description: "根据流量阈值、均摊策略或排班规则在多台阿里云 ECS 间自动切换与故障转移",
+			Version:     "1.0.0",
+			Category:    "orchestration",
+		},
+		func(m *http.ServeMux, guard extensions.GuardFunc) {
+			m.Handle("GET /api/v1/pilot/pools", guard(s.pilotListPools))
+			m.Handle("POST /api/v1/pilot/pools", guard(s.pilotSavePool))
+			m.Handle("PUT /api/v1/pilot/pools/{id}", guard(s.pilotSavePool))
+			m.Handle("DELETE /api/v1/pilot/pools/{id}", guard(s.pilotDeletePool))
+			m.Handle("POST /api/v1/pilot/pools/{id}/evaluate", guard(s.pilotEvaluatePool))
+			m.Handle("POST /api/v1/pilot/pools/{id}/switch", guard(s.pilotSwitchPool))
+			m.Handle("GET /api/v1/pilot/debug/traffic-overrides", guard(s.pilotListDebugTrafficOverrides))
+			m.Handle("POST /api/v1/pilot/debug/accounts/{id}/traffic-override", guard(s.pilotSetDebugTrafficOverride))
+			m.Handle("DELETE /api/v1/pilot/debug/accounts/{id}/traffic-override", guard(s.pilotClearDebugTrafficOverride))
+			m.Handle("DELETE /api/v1/pilot/debug/traffic-overrides", guard(s.pilotClearDebugTrafficOverrides))
+		},
+		func(ctx context.Context) error {
+			if s.pilot == nil {
+				return nil
+			}
+			return s.pilot.EvaluateAllPools(ctx)
+		},
+	)
 
-	// Gated debug endpoints (only active when CDT_DEBUG=1)
-	mux.Handle("GET /api/v1/pilot/debug/traffic-overrides", s.require("admin", http.HandlerFunc(s.pilotListDebugTrafficOverrides)))
-	mux.Handle("POST /api/v1/pilot/debug/accounts/{id}/traffic-override", s.require("admin", http.HandlerFunc(s.pilotSetDebugTrafficOverride)))
-	mux.Handle("DELETE /api/v1/pilot/debug/accounts/{id}/traffic-override", s.require("admin", http.HandlerFunc(s.pilotClearDebugTrafficOverride)))
-	mux.Handle("DELETE /api/v1/pilot/debug/traffic-overrides", s.require("admin", http.HandlerFunc(s.pilotClearDebugTrafficOverrides)))
+	ddnsExt := extensions.NewPilotModule(
+		extensions.Metadata{
+			ID:          "ddns",
+			Name:        "Cloudflare DDNS",
+			Description: "绑定流量池或单机公网 IPv4 / IPv6，自动同步 Cloudflare DNS 解析记录（支持全局默认密钥与 TCP 探活）",
+			Version:     "1.0.0",
+			Category:    "network",
+		},
+		func(m *http.ServeMux, guard extensions.GuardFunc) {
+			m.Handle("GET /api/v1/extensions/ddns/config", guard(s.pilotGetDDNSConfig))
+			m.Handle("PUT /api/v1/extensions/ddns/config", guard(s.pilotSaveDDNSConfig))
+			m.Handle("GET /api/v1/pilot/ddns", guard(s.pilotListDDNS))
+			m.Handle("POST /api/v1/pilot/ddns", guard(s.pilotSaveDDNS))
+			m.Handle("PUT /api/v1/pilot/ddns/{id}", guard(s.pilotSaveDDNS))
+			m.Handle("DELETE /api/v1/pilot/ddns/{id}", guard(s.pilotDeleteDDNS))
+			m.Handle("POST /api/v1/pilot/ddns/{id}/sync", guard(s.pilotSyncDDNS))
+		},
+		func(ctx context.Context) error {
+			if s.pilot == nil {
+				return nil
+			}
+			return s.pilot.SyncStandaloneDDNS(ctx)
+		},
+	)
 
-	// Cloudflare DDNS records
-	mux.Handle("GET /api/v1/pilot/ddns", s.require("admin", http.HandlerFunc(s.pilotListDDNS)))
-	mux.Handle("POST /api/v1/pilot/ddns", s.require("admin", http.HandlerFunc(s.pilotSaveDDNS)))
-	mux.Handle("PUT /api/v1/pilot/ddns/{id}", s.require("admin", http.HandlerFunc(s.pilotSaveDDNS)))
-	mux.Handle("DELETE /api/v1/pilot/ddns/{id}", s.require("admin", http.HandlerFunc(s.pilotDeleteDDNS)))
-	mux.Handle("POST /api/v1/pilot/ddns/{id}/sync", s.require("admin", http.HandlerFunc(s.pilotSyncDDNS)))
+	komariExt := extensions.NewPilotModule(
+		extensions.Metadata{
+			ID:          "komari",
+			Name:        "Komari 监控联动",
+			Description: "将阿里云 CDT 官方流量统计与限额自动校准同步至 Komari 探针绑定节点",
+			Version:     "1.0.0",
+			Category:    "integration",
+		},
+		func(m *http.ServeMux, guard extensions.GuardFunc) {
+			m.Handle("GET /api/v1/pilot/komari/config", guard(s.pilotGetKomariConfig))
+			m.Handle("PUT /api/v1/pilot/komari/config", guard(s.pilotSaveKomariConfig))
+			m.Handle("GET /api/v1/pilot/komari/nodes", guard(s.pilotListKomariNodes))
+			m.Handle("GET /api/v1/pilot/komari/bindings", guard(s.pilotListKomariBindings))
+			m.Handle("POST /api/v1/pilot/komari/bindings", guard(s.pilotSaveKomariBinding))
+			m.Handle("DELETE /api/v1/pilot/komari/bindings/{accountId}", guard(s.pilotDeleteKomariBinding))
+			m.Handle("POST /api/v1/pilot/komari/sync", guard(s.pilotSyncKomari))
+		},
+		func(ctx context.Context) error {
+			if s.pilot == nil {
+				return nil
+			}
+			return s.pilot.SyncKomariBindings(ctx, false)
+		},
+	)
 
-	// Komari integration config & node bindings
-	mux.Handle("GET /api/v1/pilot/komari/config", s.require("admin", http.HandlerFunc(s.pilotGetKomariConfig)))
-	mux.Handle("PUT /api/v1/pilot/komari/config", s.require("admin", http.HandlerFunc(s.pilotSaveKomariConfig)))
-	mux.Handle("GET /api/v1/pilot/komari/nodes", s.require("admin", http.HandlerFunc(s.pilotListKomariNodes)))
-	mux.Handle("GET /api/v1/pilot/komari/bindings", s.require("admin", http.HandlerFunc(s.pilotListKomariBindings)))
-	mux.Handle("POST /api/v1/pilot/komari/bindings", s.require("admin", http.HandlerFunc(s.pilotSaveKomariBinding)))
-	mux.Handle("DELETE /api/v1/pilot/komari/bindings/{accountId}", s.require("admin", http.HandlerFunc(s.pilotDeleteKomariBinding)))
-	mux.Handle("POST /api/v1/pilot/komari/sync", s.require("admin", http.HandlerFunc(s.pilotSyncKomari)))
+	s.extensions = extensions.NewManager(s.store, s.logger, poolsExt, ddnsExt, komariExt)
+	s.extensions.RegisterRoutes(mux, s.require)
 }
 
 func (s *Server) pilotSession(w http.ResponseWriter, r *http.Request) {
@@ -222,6 +280,39 @@ func (s *Server) pilotClearDebugTrafficOverrides(w http.ResponseWriter, r *http.
 	}
 	s.pilot.ClearTrafficOverride(0)
 	writeJSON(w, http.StatusOK, map[string]any{"cleared_all": true})
+}
+
+func (s *Server) pilotGetDDNSConfig(w http.ResponseWriter, r *http.Request) {
+	configured, err := s.store.HasDefaultDDNSToken(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "get_ddns_config_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"default_token_configured": configured})
+}
+
+func (s *Server) pilotSaveDDNSConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		APIToken string `json:"api_token"`
+		Clear    bool   `json:"clear"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	token := strings.TrimSpace(req.APIToken)
+	if !req.Clear && token == "" {
+		writeError(w, http.StatusBadRequest, "missing_token", "Cloudflare API Token 不能为空")
+		return
+	}
+	if req.Clear {
+		token = ""
+	}
+	if err := s.store.SetDefaultDDNSToken(r.Context(), token); err != nil {
+		writeError(w, http.StatusInternalServerError, "save_ddns_config_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"default_token_configured": !req.Clear})
 }
 
 func (s *Server) pilotListDDNS(w http.ResponseWriter, r *http.Request) {

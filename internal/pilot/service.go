@@ -298,19 +298,21 @@ func (s *Service) loadPoolSnapshot(ctx context.Context, poolID int64) (*pool.Poo
 
 	// Inspect bound enabled DDNS records to determine required address families (A/AAAA) & inherited ProbePort.
 	var boundDDNS []ddns.RecordConfig
-	if recs, rErr := s.store.ListDDNSRecords(ctx, false); rErr == nil {
-		for _, rec := range recs {
-			if !rec.Enabled || rec.TargetType != "pool" || rec.TargetID != target.ID {
-				continue
-			}
-			boundDDNS = append(boundDDNS, rec)
-			if rec.RecordType == "A" {
-				target.RequiredIPv4 = true
-			} else if rec.RecordType == "AAAA" {
-				target.RequiredIPv6 = true
-			}
-			if target.ProbePort == 0 && rec.ProbePort > 0 {
-				target.ProbePort = rec.ProbePort
+	if s.isDDNSEnabled(ctx) {
+		if recs, rErr := s.store.ListDDNSRecords(ctx, false); rErr == nil {
+			for _, rec := range recs {
+				if !rec.Enabled || rec.TargetType != "pool" || rec.TargetID != target.ID {
+					continue
+				}
+				boundDDNS = append(boundDDNS, rec)
+				if rec.RecordType == "A" {
+					target.RequiredIPv4 = true
+				} else if rec.RecordType == "AAAA" {
+					target.RequiredIPv6 = true
+				}
+				if target.ProbePort == 0 && rec.ProbePort > 0 {
+					target.ProbePort = rec.ProbePort
+				}
 			}
 		}
 	}
@@ -321,6 +323,10 @@ func (s *Service) EvaluatePool(ctx context.Context, poolID int64) (pool.Result, 
 	mu := s.lockForPool(poolID)
 	mu.Lock()
 	defer mu.Unlock()
+
+	if !s.isPoolsEnabled(ctx) {
+		return pool.Result{}, errors.New("多账号流量池轮换扩展尚未启用")
+	}
 
 	evalCtx, evalCancel := context.WithCancel(ctx)
 	s.lockMu.Lock()
@@ -432,6 +438,10 @@ func (s *Service) SwitchPool(ctx context.Context, poolID, targetAccountID int64)
 	mu := s.lockForPool(poolID)
 	mu.Lock()
 	defer mu.Unlock()
+
+	if !s.isPoolsEnabled(ctx) {
+		return pool.Result{}, errors.New("多账号流量池轮换扩展尚未启用")
+	}
 
 	evalCtx, evalCancel := context.WithCancel(ctx)
 	s.lockMu.Lock()
@@ -563,6 +573,22 @@ func (s *Service) resolveTarget(ctx context.Context, targetType string, targetID
 	return "", "", "", effectiveProbePort, fmt.Errorf("account #%d not found", acctID)
 }
 
+func (s *Service) isPoolsEnabled(ctx context.Context) bool {
+	if s.store == nil {
+		return false
+	}
+	val, ok, err := s.store.GetSetting(ctx, "ext_enabled_pools")
+	return err == nil && ok && (val == "1" || strings.EqualFold(val, "true"))
+}
+
+func (s *Service) isDDNSEnabled(ctx context.Context) bool {
+	if s.store == nil {
+		return false
+	}
+	val, ok, err := s.store.GetSetting(ctx, "ext_enabled_ddns")
+	return err == nil && ok && (val == "1" || strings.EqualFold(val, "true"))
+}
+
 func (s *Service) applyDDNSRecord(ctx context.Context, rec ddns.RecordConfig, ip4, ip6 string, requireIP bool) (bool, error) {
 	targetIP := ip4
 	if rec.RecordType == "AAAA" {
@@ -576,13 +602,27 @@ func (s *Service) applyDDNSRecord(ctx context.Context, rec ddns.RecordConfig, ip
 		}
 		return false, nil
 	}
+	token := strings.TrimSpace(rec.APIToken)
+	if token == "" {
+		defTok, tErr := s.store.GetDefaultDDNSToken(ctx)
+		if tErr != nil {
+			_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, tErr.Error())
+			return false, tErr
+		}
+		token = strings.TrimSpace(defTok)
+	}
+	if token == "" {
+		err := errors.New("未配置 Cloudflare API Token")
+		_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
+		return false, err
+	}
 	if rec.ProbePort > 0 {
 		if err := ddns.ProbeTCP(ctx, targetIP, rec.ProbePort, 5*time.Second); err != nil {
 			_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, "TCP probe failed: "+err.Error())
 			return false, err
 		}
 	}
-	changed, err := s.ddnsClient.SyncRecord(ctx, rec.APIToken, rec.ZoneID, rec.Name, rec.RecordType, targetIP, rec.TTL, rec.Proxied)
+	changed, err := s.ddnsClient.SyncRecord(ctx, token, rec.ZoneID, rec.Name, rec.RecordType, targetIP, rec.TTL, rec.Proxied)
 	if err != nil {
 		_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
 		return false, err
@@ -724,6 +764,9 @@ func (s *Service) ProbePort(ctx context.Context, ip string, port int) error {
 }
 
 func (s *Service) SyncDNS(ctx context.Context, poolID int64, ipv4, ipv6 string) error {
+	if !s.isDDNSEnabled(ctx) {
+		return nil
+	}
 	// Re-verify pool is still enabled right before writing DNS (guards against concurrent disable/delete).
 	pools, err := s.store.ListPools(ctx)
 	if err != nil {

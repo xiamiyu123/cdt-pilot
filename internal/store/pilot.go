@@ -67,14 +67,48 @@ CREATE TABLE IF NOT EXISTS pilot_komari_bindings (
 `
 
 func (s *Store) migratePilot(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, pilotSchema)
-	return err
+	if _, err := s.db.ExecContext(ctx, pilotSchema); err != nil {
+		return err
+	}
+	return s.seedLegacyExtensionFlags(ctx)
+}
+
+func (s *Store) seedLegacyExtensionFlags(ctx context.Context) error {
+	seedIfNotSet := func(extID string, query string) error {
+		key := "ext_enabled_" + extID
+		if _, ok, err := s.GetSetting(ctx, key); err != nil || ok {
+			return err
+		}
+		var count int
+		if err := s.db.QueryRowContext(ctx, query).Scan(&count); err != nil {
+			return err
+		}
+		if count > 0 {
+			_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO settings(key, value) VALUES(?, 'true')`, key)
+			return err
+		}
+		return nil
+	}
+	if err := seedIfNotSet("pools", `SELECT COUNT(1) FROM pilot_pools`); err != nil {
+		return err
+	}
+	if err := seedIfNotSet("ddns", `SELECT COUNT(1) FROM pilot_ddns_records`); err != nil {
+		return err
+	}
+	return seedIfNotSet("komari", `SELECT (SELECT COUNT(1) FROM pilot_komari_bindings) + (SELECT COUNT(1) FROM settings WHERE key='pilot_komari_enabled' AND value IN ('1', 'true'))`)
 }
 
 // IsAccountInEnabledPool reports whether an account is managed by an enabled traffic pool.
 func (s *Store) IsAccountInEnabledPool(ctx context.Context, accountID int64) (bool, error) {
+	val, ok, err := s.GetSetting(ctx, "ext_enabled_pools")
+	if err != nil {
+		return false, err
+	}
+	if !ok || (val != "1" && !strings.EqualFold(val, "true")) {
+		return false, nil
+	}
 	var count int
-	err := s.db.QueryRowContext(ctx, `
+	err = s.db.QueryRowContext(ctx, `
 		SELECT COUNT(1)
 		FROM pilot_pool_members m
 		JOIN pilot_pools p ON p.id = m.pool_id
@@ -403,8 +437,14 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 	} else if rec.ID > 0 {
 		_ = s.db.QueryRowContext(ctx, `SELECT api_token FROM pilot_ddns_records WHERE id=?`, rec.ID).Scan(&encToken)
 	}
-	if encToken == "" {
-		return 0, errors.New("cloudflare api_token is required")
+	if rec.Enabled && encToken == "" {
+		hasDefault, defErr := s.HasDefaultDDNSToken(ctx)
+		if defErr != nil {
+			return 0, defErr
+		}
+		if !hasDefault {
+			return 0, errors.New("请先配置全局 Cloudflare API Token 或为此记录单独填写 Token")
+		}
 	}
 
 	if rec.ID == 0 {

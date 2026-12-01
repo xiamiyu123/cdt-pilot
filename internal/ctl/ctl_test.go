@@ -37,6 +37,11 @@ func TestCtlFullWorkflowAgainstRealServer(t *testing.T) {
 	eng := engine.New(st, provider, notify.New(), logger, 1)
 	apiSrv := httpapi.New(st, eng, fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}, logger)
 	apiSrv.SetPilotService(pilot.NewService(st, provider, logger))
+	for _, id := range []string{"pools", "ddns", "komari"} {
+		if err := apiSrv.Extensions().SetEnabled(context.Background(), id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	ts := httptest.NewServer(apiSrv.Handler())
 	defer ts.Close()
@@ -172,6 +177,11 @@ func TestCtlSetupAndStatusHint(t *testing.T) {
 	eng := engine.New(st, provider, notify.New(), logger, 1)
 	apiSrv := httpapi.New(st, eng, fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}, logger)
 	apiSrv.SetPilotService(pilot.NewService(st, provider, logger))
+	for _, id := range []string{"pools", "ddns", "komari"} {
+		if err := apiSrv.Extensions().SetEnabled(context.Background(), id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	ts := httptest.NewServer(apiSrv.Handler())
 	defer ts.Close()
@@ -290,6 +300,11 @@ func TestCtlPoolSwitchDryRunAndDebugOverride(t *testing.T) {
 	eng := engine.New(st, provider, notify.New(), logger, 1)
 	apiSrv := httpapi.New(st, eng, fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}, logger)
 	apiSrv.SetPilotService(pilot.NewService(st, provider, logger))
+	for _, id := range []string{"pools", "ddns", "komari"} {
+		if err := apiSrv.Extensions().SetEnabled(context.Background(), id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	ts := httptest.NewServer(apiSrv.Handler())
 	defer ts.Close()

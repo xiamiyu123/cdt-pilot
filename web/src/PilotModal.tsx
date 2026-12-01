@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { CSSProperties } from 'react'
-import { ArrowDown, ArrowUp, Globe2, Layers, Link2, Play, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Globe2, KeyRound, Layers, Link2, Play, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
 import { api } from './api'
 import type { Account } from './types'
 
@@ -114,16 +114,39 @@ function normalizePositions(members: PoolMember[]): PoolMember[] {
 
 export default function PilotModal({
   accounts,
+  initialTab,
+  enabledExtensions,
   onClose,
   notify,
 }: {
   accounts: Account[]
+  initialTab?: 'pools' | 'ddns' | 'komari'
+  enabledExtensions?: string[]
   onClose: () => void
   notify: (message: string, tone?: ToastTone) => void
 }) {
-  const [tab, setTab] = useState<'pools' | 'ddns' | 'komari'>('pools')
+  const activeExts: Array<'pools' | 'ddns' | 'komari'> =
+    enabledExtensions && enabledExtensions.length > 0
+      ? enabledExtensions.filter((e): e is 'pools' | 'ddns' | 'komari' => e === 'pools' || e === 'ddns' || e === 'komari')
+      : ['pools', 'ddns', 'komari']
+  const hasPools = activeExts.includes('pools')
+  const hasDDNS = activeExts.includes('ddns')
+  const hasKomari = activeExts.includes('komari')
+
+  const resolveTab = useCallback((): 'pools' | 'ddns' | 'komari' => {
+    if (initialTab && activeExts.includes(initialTab)) return initialTab
+    return activeExts[0] ?? 'pools'
+  }, [initialTab, activeExts.join(',')])
+
+  const [tab, setTab] = useState<'pools' | 'ddns' | 'komari'>(resolveTab)
+  useEffect(() => {
+    setTab(resolveTab())
+  }, [resolveTab])
+
   const [pools, setPools] = useState<Pool[]>([])
   const [ddnsList, setDdnsList] = useState<DDNSRecord[]>([])
+  const [defaultTokenConfigured, setDefaultTokenConfigured] = useState(false)
+  const [defaultTokenInput, setDefaultTokenInput] = useState('')
   const [komariCfg, setKomariCfg] = useState<KomariConfig>({ enabled: false, base_url: 'http://127.0.0.1:25774' })
   const [komariNodes, setKomariNodes] = useState<KomariNode[]>([])
   const [bindings, setBindings] = useState<KomariBinding[]>([])
@@ -141,20 +164,22 @@ export default function PilotModal({
 
   const loadAll = useCallback(async () => {
     try {
-      const [pRes, dRes, kCfg, bRes] = await Promise.all([
-        api<{ pools: Pool[] }>('/api/v1/pilot/pools'),
-        api<{ records: DDNSRecord[] }>('/api/v1/pilot/ddns'),
-        api<KomariConfig>('/api/v1/pilot/komari/config'),
-        api<{ bindings: KomariBinding[] }>('/api/v1/pilot/komari/bindings'),
+      const [pRes, dRes, dCfg, kCfg, bRes] = await Promise.all([
+        hasPools ? api<{ pools: Pool[] }>('/api/v1/pilot/pools') : Promise.resolve({ pools: [] as Pool[] }),
+        hasDDNS ? api<{ records: DDNSRecord[] }>('/api/v1/pilot/ddns') : Promise.resolve({ records: [] as DDNSRecord[] }),
+        hasDDNS ? api<{ default_token_configured: boolean }>('/api/v1/extensions/ddns/config') : Promise.resolve({ default_token_configured: false }),
+        hasKomari ? api<KomariConfig>('/api/v1/pilot/komari/config') : Promise.resolve({ enabled: false, base_url: 'http://127.0.0.1:25774' } as KomariConfig),
+        hasKomari ? api<{ bindings: KomariBinding[] }>('/api/v1/pilot/komari/bindings') : Promise.resolve({ bindings: [] as KomariBinding[] }),
       ])
       setPools(pRes.pools ?? [])
       setDdnsList(dRes.records ?? [])
+      setDefaultTokenConfigured(Boolean(dCfg.default_token_configured))
       setKomariCfg(kCfg)
       setBindings(bRes.bindings ?? [])
     } catch (err) {
       notify(err instanceof Error ? err.message : '加载 Pilot 配置失败', 'error')
     }
-  }, [notify])
+  }, [hasPools, hasDDNS, hasKomari, notify])
 
   useEffect(() => {
     void loadAll()
@@ -230,10 +255,32 @@ export default function PilotModal({
     })
   }
 
+  const saveDefaultDDNSToken = () => {
+    const trimmed = defaultTokenInput.trim()
+    if (!trimmed) return notify('请输入 Cloudflare API Token', 'error')
+    void runAction(async () => {
+      await api('/api/v1/extensions/ddns/config', { method: 'PUT', body: JSON.stringify({ api_token: trimmed, clear: false }) })
+      setDefaultTokenConfigured(true)
+      setDefaultTokenInput('')
+      notify('全局 Cloudflare API 密钥已保存', 'success')
+    })
+  }
+
+  const clearDefaultDDNSToken = () => {
+    void runAction(async () => {
+      await api('/api/v1/extensions/ddns/config', { method: 'PUT', body: JSON.stringify({ clear: true }) })
+      setDefaultTokenConfigured(false)
+      setDefaultTokenInput('')
+      notify('已清除全局 Cloudflare API 密钥', 'success')
+    })
+  }
+
   const saveDDNS = () => {
     if (!ddnsDraft.name.trim() || !ddnsDraft.zone_id.trim()) return notify('请填写域名和 Zone ID', 'error')
     if (ddnsDraft.target_id <= 0) return notify('请选择绑定目标', 'error')
-    if (ddnsDraft.id === 0 && !(ddnsDraft.api_token || '').trim()) return notify('新建 DDNS 记录必须填写 Cloudflare API Token', 'error')
+    if (ddnsDraft.id === 0 && !defaultTokenConfigured && !(ddnsDraft.api_token || '').trim()) {
+      return notify('请先配置全局 Cloudflare API Token 或为此记录单独填写 Token', 'error')
+    }
     void runAction(async () => {
       const endpoint = ddnsDraft.id > 0 ? `/api/v1/pilot/ddns/${ddnsDraft.id}` : '/api/v1/pilot/ddns'
       await api(endpoint, { method: ddnsDraft.id > 0 ? 'PUT' : 'POST', body: JSON.stringify(ddnsDraft) })
@@ -297,15 +344,21 @@ export default function PilotModal({
         </header>
 
         <nav className="settings-tabs">
-          <button className={tab === 'pools' ? 'active' : ''} onClick={() => setTab('pools')}>
-            <Layers size={16} />流量池轮替 ({pools.length})
-          </button>
-          <button className={tab === 'ddns' ? 'active' : ''} onClick={() => setTab('ddns')}>
-            <Globe2 size={16} />Cloudflare DDNS ({ddnsList.length})
-          </button>
-          <button className={tab === 'komari' ? 'active' : ''} onClick={() => setTab('komari')}>
-            <Link2 size={16} />Komari 节点校准 ({bindings.length})
-          </button>
+          {hasPools && (
+            <button className={tab === 'pools' ? 'active' : ''} onClick={() => setTab('pools')}>
+              <Layers size={16} />流量池轮替 ({pools.length})
+            </button>
+          )}
+          {hasDDNS && (
+            <button className={tab === 'ddns' ? 'active' : ''} onClick={() => setTab('ddns')}>
+              <Globe2 size={16} />Cloudflare DDNS ({ddnsList.length})
+            </button>
+          )}
+          {hasKomari && (
+            <button className={tab === 'komari' ? 'active' : ''} onClick={() => setTab('komari')}>
+              <Link2 size={16} />Komari 节点校准 ({bindings.length})
+            </button>
+          )}
         </nav>
 
         <div className="settings-content">
@@ -472,6 +525,35 @@ export default function PilotModal({
           {tab === 'ddns' && (
             <div style={{ display: 'grid', gap: 18 }}>
               <div className="glass-card" style={{ padding: 20 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <KeyRound size={16} />
+                    <h3 style={{ margin: 0 }}>Cloudflare API 密钥</h3>
+                    <span className={`ext-badge ${defaultTokenConfigured ? 'ext-badge--active' : ''}`}>
+                      {defaultTokenConfigured ? '已配置全局密钥' : '未配置'}
+                    </span>
+                  </div>
+                  <span className="muted" style={{ fontSize: 12 }}>作为全部 DDNS 记录的默认 Token，各记录也可单独覆盖</span>
+                </div>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+                  <div className="field" style={{ flex: 1, minWidth: 240 }}>
+                    <label>{defaultTokenConfigured ? '更新全局 API Token（已加密保存）' : '输入全局 Cloudflare API Token'}</label>
+                    <input
+                      style={selectStyle}
+                      type="password"
+                      value={defaultTokenInput}
+                      onChange={(e) => setDefaultTokenInput(e.target.value)}
+                      placeholder={defaultTokenConfigured ? '输入新 Token 以覆盖旧密钥' : '粘贴 Zone:DNS:Edit Token'}
+                    />
+                  </div>
+                  <button className="button button--primary" disabled={busy} onClick={saveDefaultDDNSToken}>保存密钥</button>
+                  {defaultTokenConfigured && (
+                    <button className="button button--secondary" disabled={busy} onClick={clearDefaultDDNSToken}>清除</button>
+                  )}
+                </div>
+              </div>
+
+              <div className="glass-card" style={{ padding: 20 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
                   <h3 style={{ margin: 0 }}>{ddnsDraft.id ? `编辑 DDNS #${ddnsDraft.id}` : '添加 Cloudflare DDNS 记录'}</h3>
                   {ddnsDraft.id > 0 && (
@@ -488,8 +570,8 @@ export default function PilotModal({
                     <input style={selectStyle} value={ddnsDraft.zone_id} onChange={(e) => setDdnsDraft({ ...ddnsDraft, zone_id: e.target.value })} />
                   </div>
                   <div className="field">
-                    <label>Cloudflare API Token（留空保持原值）</label>
-                    <input style={selectStyle} type="password" value={ddnsDraft.api_token || ''} onChange={(e) => setDdnsDraft({ ...ddnsDraft, api_token: e.target.value })} placeholder={ddnsDraft.token_configured ? '已加密保存' : '填入 DNS Edit Token'} />
+                    <label>{ddnsDraft.token_configured ? '独立 API Token（已配置，留空保持不变）' : '独立 API Token（可选，留空使用全局密钥）'}</label>
+                    <input style={selectStyle} type="password" value={ddnsDraft.api_token || ''} onChange={(e) => setDdnsDraft({ ...ddnsDraft, api_token: e.target.value })} placeholder={ddnsDraft.token_configured ? '已配置独立密钥，留空保持不变' : (defaultTokenConfigured ? '留空将沿用上方全局密钥' : '未配全局密钥，请填写 DNS Edit Token')} />
                   </div>
                   <div className="field">
                     <label>记录类型</label>

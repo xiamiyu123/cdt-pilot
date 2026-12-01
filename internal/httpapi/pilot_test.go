@@ -38,6 +38,40 @@ func TestPilotPluginAuthAndCRUD(t *testing.T) {
 		t.Fatalf("expected 401 from non-loopback, got %d", recRemote.Code)
 	}
 
+	// 1b. Fresh install has pools/ddns/komari disabled by default and routes return 404.
+	for _, p := range []string{"/api/v1/pilot/pools", "/api/v1/pilot/ddns", "/api/v1/pilot/komari/config"} {
+		reqDis := httptest.NewRequest(http.MethodGet, p, nil)
+		reqDis.RemoteAddr = "127.0.0.1:43210"
+		reqDis.Header.Set("X-Plugin-Token", "super-secret-loopback-token")
+		recDis := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recDis, reqDis)
+		if recDis.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 when %s extension disabled, got %d %s", p, recDis.Code, recDis.Body.String())
+		}
+	}
+
+	for _, id := range []string{"pools", "ddns", "komari"} {
+		reqEn := httptest.NewRequest(http.MethodPost, "/api/v1/extensions/"+id+"/enable", nil)
+		reqEn.RemoteAddr = "127.0.0.1:43210"
+		reqEn.Header.Set("X-Plugin-Token", "super-secret-loopback-token")
+		recEn := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recEn, reqEn)
+		if recEn.Code != http.StatusOK {
+			t.Fatalf("enable extension %s failed: %d %s", id, recEn.Code, recEn.Body.String())
+		}
+	}
+
+	// Test global default Cloudflare API Token config & fallback creation.
+	reqCfg := httptest.NewRequest(http.MethodPut, "/api/v1/extensions/ddns/config", strings.NewReader(`{"api_token":"global-cf-token"}`))
+	reqCfg.RemoteAddr = "127.0.0.1:43210"
+	reqCfg.Header.Set("X-Plugin-Token", "super-secret-loopback-token")
+	reqCfg.Header.Set("Content-Type", "application/json")
+	recCfg := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recCfg, reqCfg)
+	if recCfg.Code != http.StatusOK {
+		t.Fatalf("save ddns global token failed: %d %s", recCfg.Code, recCfg.Body.String())
+	}
+
 	// 2. Accept X-Plugin-Token from 127.0.0.1 and create a pool (POST without CSRF cookie)
 	reqCreate := httptest.NewRequest(http.MethodPost, "/api/v1/pilot/pools",
 		strings.NewReader(`{"name":"HK-Pool","mode":"relay","enabled":true,"stop_standby":true,"members":[{"account_id":1,"position":0},{"account_id":2,"position":1}]}`))
@@ -60,6 +94,17 @@ func TestPilotPluginAuthAndCRUD(t *testing.T) {
 		t.Fatalf("create ddns failed: %d %s", recDDNS.Code, recDDNS.Body.String())
 	}
 
+	// Also create a second DDNS record omitting per-record api_token (relying on global key).
+	reqDDNSGlobal := httptest.NewRequest(http.MethodPost, "/api/v1/pilot/ddns",
+		strings.NewReader(`{"name":"hk-v6.example.com","zone_id":"z1","record_type":"AAAA","ttl":60,"target_type":"pool","target_id":1,"enabled":true}`))
+	reqDDNSGlobal.RemoteAddr = "127.0.0.1:43210"
+	reqDDNSGlobal.Header.Set("X-Plugin-Token", "super-secret-loopback-token")
+	recDDNSGlobal := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDDNSGlobal, reqDDNSGlobal)
+	if recDDNSGlobal.Code != http.StatusOK {
+		t.Fatalf("create ddns with global token failed: %d %s", recDDNSGlobal.Code, recDDNSGlobal.Body.String())
+	}
+
 	reqList := httptest.NewRequest(http.MethodGet, "/api/v1/pilot/ddns", nil)
 	reqList.RemoteAddr = "127.0.0.1:43210"
 	reqList.Header.Set("X-Plugin-Token", "super-secret-loopback-token")
@@ -68,7 +113,7 @@ func TestPilotPluginAuthAndCRUD(t *testing.T) {
 	if recList.Code != http.StatusOK {
 		t.Fatalf("list ddns failed: %d", recList.Code)
 	}
-	if strings.Contains(recList.Body.String(), "cf-secret-123") {
+	if strings.Contains(recList.Body.String(), "cf-secret-123") || strings.Contains(recList.Body.String(), "global-cf-token") {
 		t.Fatal("DDNS API token leaked in GET response")
 	}
 	var ddnsResp struct {
@@ -77,7 +122,7 @@ func TestPilotPluginAuthAndCRUD(t *testing.T) {
 			TokenConfigured bool   `json:"token_configured"`
 		} `json:"records"`
 	}
-	if err := json.Unmarshal(recList.Body.Bytes(), &ddnsResp); err != nil || len(ddnsResp.Records) != 1 || !ddnsResp.Records[0].TokenConfigured {
+	if err := json.Unmarshal(recList.Body.Bytes(), &ddnsResp); err != nil || len(ddnsResp.Records) != 2 || !ddnsResp.Records[0].TokenConfigured || ddnsResp.Records[1].TokenConfigured {
 		t.Fatalf("unexpected ddns list: %s", recList.Body.String())
 	}
 
@@ -168,6 +213,12 @@ func TestPilotSwitchDryRunAndDebugTrafficOverride(t *testing.T) {
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		return rec
+	}
+
+	for _, id := range []string{"pools", "ddns"} {
+		if rec := doReq(http.MethodPost, "/api/v1/extensions/"+id+"/enable", ""); rec.Code != http.StatusOK {
+			t.Fatalf("enable %s failed: %d %s", id, rec.Code, rec.Body.String())
+		}
 	}
 
 	if rec := doReq(http.MethodPost, "/api/v1/pilot/pools", `{"name":"P1","mode":"relay","enabled":true,"stop_standby":true,"probe_port":443,"members":[{"account_id":1,"position":0},{"account_id":2,"position":1}]}`); rec.Code != http.StatusOK {

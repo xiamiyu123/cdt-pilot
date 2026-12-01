@@ -108,9 +108,9 @@ func main() {
 	}
 
 	pilotSvc := pilot.NewService(st, provider, logger) // [cdt-pilot]
-	pilotSvc.Start(ctx)                                // [cdt-pilot] only start background ticker in serve mode
 	api := httpapi.New(st, eng, web.FS(), logger, httpapi.BuildInfo{Version: version, Commit: commit, BuiltAt: builtAt})
-	api.SetPilotService(pilotSvc) // [cdt-pilot]
+	api.SetPilotService(pilotSvc)     // [cdt-pilot]
+	go api.Extensions().Run(ctx)      // [cdt-pilot] only start background ticker in serve mode for enabled extensions
 	server := &http.Server{
 		Addr: *listen, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20,

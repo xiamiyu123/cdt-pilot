@@ -23,7 +23,8 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/engine"
-	"github.com/wang4386/CDT-Monitor/internal/pilot" // [cdt-pilot]
+	"github.com/wang4386/CDT-Monitor/internal/extensions" // [cdt-pilot]
+	"github.com/wang4386/CDT-Monitor/internal/pilot"      // [cdt-pilot]
 	"github.com/wang4386/CDT-Monitor/internal/scheduler"
 	"github.com/wang4386/CDT-Monitor/internal/security"
 	"github.com/wang4386/CDT-Monitor/internal/store"
@@ -40,10 +41,11 @@ type contextKey string
 const principalKey contextKey = "principal"
 
 type Server struct {
-	store    *store.Store
-	engine   *engine.Engine
-	pilot    *pilot.Service // [cdt-pilot]
-	logger   *slog.Logger
+	store      *store.Store
+	engine     *engine.Engine
+	pilot      *pilot.Service      // [cdt-pilot]
+	extensions *extensions.Manager // [cdt-pilot]
+	logger     *slog.Logger
 	assets   fs.FS
 	handler  http.Handler
 	mu       sync.Mutex
