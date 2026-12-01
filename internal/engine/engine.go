@@ -327,38 +327,49 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	} else if cronStartDue {
 		scheduledAction, cronSchedule, cronOccurrence, cronExpression = "start", true, cronStartAt, account.StartCron
 	}
+	deferredScheduledStart := false
 	if scheduledAction != "" {
-		var changed bool
-		var runErr error
-		if cronSchedule {
-			changed, runErr = e.executeCronScheduledAction(ctx, config, account, secret, scheduledAction, cronExpression, cronOccurrence)
+		if scheduledAction == "start" && config.ThresholdAction == "isolate_network" {
+			deferredScheduledStart = true
 		} else {
-			changed, runErr = e.executeScheduledAction(ctx, config, account, secret, scheduledAction, now)
-		}
-		if runErr != nil {
-			return "", runErr
-		}
-		if changed {
-			actionLabel := "scheduled_" + scheduledAction
+			var changed bool
+			var runErr error
 			if cronSchedule {
-				actionLabel = "cron_" + scheduledAction
-			}
-			actions = append(actions, actionLabel)
-			if scheduledAction == "start" {
-				account.InstanceStatus = domain.StatusStarting
+				changed, runErr = e.executeCronScheduledAction(ctx, config, account, secret, scheduledAction, cronExpression, cronOccurrence)
 			} else {
-				account.InstanceStatus = domain.StatusStopping
+				changed, runErr = e.executeScheduledAction(ctx, config, account, secret, scheduledAction, now)
 			}
-			statusChangedBySchedule = true
+			if runErr != nil {
+				return "", runErr
+			}
+			if changed {
+				actionLabel := "scheduled_" + scheduledAction
+				if cronSchedule {
+					actionLabel = "cron_" + scheduledAction
+				}
+				actions = append(actions, actionLabel)
+				if scheduledAction == "start" {
+					account.InstanceStatus = domain.StatusStarting
+				} else {
+					account.InstanceStatus = domain.StatusStopping
+				}
+				statusChangedBySchedule = true
+			}
 		}
 	}
 
+	isoState, hasIsoState, _ := e.store.GetNetworkIsolationState(ctx, account.ID)
+	continuousFuse := config.ContinuousFuse == nil || *config.ContinuousFuse
 	interval := time.Duration(config.APIInterval) * time.Second
 	if transient(account.InstanceStatus) {
 		interval = time.Minute
 	}
-	due := force || account.UpdatedAt.IsZero() || time.Since(account.UpdatedAt) >= interval || now.Minute() == 0 || statusChangedBySchedule
+	due := force || account.UpdatedAt.IsZero() || time.Since(account.UpdatedAt) >= interval || now.Minute() == 0 || statusChangedBySchedule || deferredScheduledStart || (hasIsoState && config.ThresholdAction == "stop_and_notify") ||
+		(config.ThresholdAction == "isolate_network" && ((hasIsoState && (!isoState.Applied || (account.InstanceID != "" && !isoState.IPv6Protected && (strings.TrimSpace(account.PublicIPv6) != "" || account.PublicIPUpdatedAt.IsZero())))) ||
+			(account.InstanceID != "" && usagePercent(account.TrafficUsed, account.MaxTraffic) >= float64(config.TrafficThreshold) && (!hasIsoState || !isoState.Applied))))
 	traffic, status := account.TrafficUsed, account.InstanceStatus
+	var polledDetails aliyun.InstanceDetails
+	var polledDetailsOK, polledTrafficOK, isolationDrifted, unverifiedIsoPoll bool
 	if due {
 		var trafficErr, statusErr, detailsErr error
 		var details aliyun.InstanceDetails
@@ -380,6 +391,9 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			}
 		}()
 		wait.Wait()
+		polledDetails = details
+		polledTrafficOK = trafficErr == nil
+		polledDetailsOK = detailsErr == nil && statusErr == nil && status != ""
 		if details.IPv6Error != nil {
 			_ = e.store.AddLog(ctx, "warning", fmt.Sprintf("IPv6 补充查询失败 [%s]（需 ecs:DescribeNetworkInterfaces 权限）: %v", masked(account.AccessKeyID), details.IPv6Error))
 			// Keep the last address on lookup failure; a successful empty result clears it.
@@ -397,8 +411,39 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			}
 			_ = e.store.AddLog(ctx, "error", fmt.Sprintf("实例详情查询失败 [%s]: %v", masked(account.AccessKeyID), queryErr))
 		}
+		polledOverThreshold := usagePercent(traffic, account.MaxTraffic) >= float64(config.TrafficThreshold)
+		targetChangedBeforeUpdate := hasIsoState &&
+			((isoState.InstanceID != "" && isoState.InstanceID != account.InstanceID) ||
+				(isoState.RegionID != "" && isoState.RegionID != account.RegionID))
+		if (polledOverThreshold || !polledTrafficOK) && config.ThresholdAction == "isolate_network" && hasIsoState && isoState.Applied && !targetChangedBeforeUpdate {
+			if !polledDetailsOK && (continuousFuse || (!isoState.IPv6Protected && strings.TrimSpace(account.PublicIPv6) == "")) {
+				unverifiedIsoPoll = true
+			} else if continuousFuse && polledDetailsOK && (polledDetails.HasSecondaryENI ||
+				(len(polledDetails.SecurityGroupIDs) > 0 && (len(polledDetails.SecurityGroupIDs) != 1 || polledDetails.SecurityGroupIDs[0] != isoState.IsolationGroupID))) {
+				isolationDrifted = true
+			}
+			if unverifiedIsoPoll || isolationDrifted {
+				isoState.Applied = false
+				dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				saveErr := e.store.SaveNetworkIsolationState(dbCtx, account.ID, isoState)
+				dbCancel()
+				if saveErr != nil {
+					_ = e.store.AddLog(ctx, "error", fmt.Sprintf("保存隔离状态校验失败 [%s]: %v", masked(account.AccessKeyID), saveErr))
+					return "", saveErr
+				}
+			}
+		}
+		if (polledOverThreshold || !polledTrafficOK) && config.ThresholdAction == "isolate_network" && !polledDetailsOK && strings.TrimSpace(account.PublicIPv6) == "" {
+			unverifiedIsoPoll = true
+		}
 		updatedAt := time.Now().UTC()
 		if trafficErr != nil {
+			updatedAt = account.UpdatedAt
+			if config.ThresholdAction == "isolate_network" {
+				// Force next poll due under isolate_network so cached low usage cannot unlock keep-alive on !due.
+				updatedAt = time.Unix(0, 0).UTC()
+			}
+		} else if unverifiedIsoPoll || (!polledDetailsOK && config.ThresholdAction == "isolate_network" && continuousFuse) {
 			updatedAt = account.UpdatedAt
 		}
 		scheduledStart := slices.Contains(actions, "scheduled_start") || slices.Contains(actions, "cron_start")
@@ -410,14 +455,29 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 				status = domain.StatusStopping
 			}
 		}
+		rtCtx := ctx
+		var rtCancel context.CancelFunc
+		if config.ThresholdAction == "isolate_network" {
+			rtCtx, rtCancel = context.WithTimeout(context.Background(), 5*time.Second)
+		}
 		if detailsErr == nil && statusErr == nil && account.InstanceID != "" {
 			ipUpdatedAt := time.Now().UTC()
-			if err = e.store.UpdateRuntimeWithIPs(ctx, account.ID, traffic, status, details.PublicIP, details.PublicIPv6, ipUpdatedAt, updatedAt); err != nil {
+			err = e.store.UpdateRuntimeWithIPs(rtCtx, account.ID, traffic, status, details.PublicIP, details.PublicIPv6, ipUpdatedAt, updatedAt)
+			if rtCancel != nil {
+				rtCancel()
+			}
+			if err != nil {
 				return "", err
 			}
 			account.PublicIP, account.PublicIPv6, account.PublicIPUpdatedAt = details.PublicIP, details.PublicIPv6, ipUpdatedAt
-		} else if err = e.store.UpdateRuntime(ctx, account.ID, traffic, status, updatedAt); err != nil {
-			return "", err
+		} else {
+			err = e.store.UpdateRuntime(rtCtx, account.ID, traffic, status, updatedAt)
+			if rtCancel != nil {
+				rtCancel()
+			}
+			if err != nil {
+				return "", err
+			}
 		}
 		if trafficErr == nil {
 			_ = e.store.AddTrafficStats(ctx, account.ID, traffic, now)
@@ -446,47 +506,284 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 
 	percentage := usagePercent(traffic, account.MaxTraffic)
 	overThreshold := percentage >= float64(config.TrafficThreshold)
-	thresholdKey := fmt.Sprintf("threshold:%d:active", account.ID)
+	targetChangedWhileIsolated := hasIsoState &&
+		((isoState.InstanceID != "" && isoState.InstanceID != account.InstanceID) ||
+			(isoState.RegionID != "" && isoState.RegionID != account.RegionID))
+	needsIPv6Reconcile := hasIsoState && isoState.Applied && !targetChangedWhileIsolated &&
+		strings.TrimSpace(account.PublicIPv6) != "" && !isoState.IPv6Protected
+	isIsolated := hasIsoState && isoState.Applied && !targetChangedWhileIsolated && !needsIPv6Reconcile && !isolationDrifted && !unverifiedIsoPoll
+	thresholdKey := fmt.Sprintf("threshold:%d:%s:active", account.ID, config.ThresholdAction)
+	legacyThresholdKey := fmt.Sprintf("threshold:%d:active", account.ID)
+	isolateActiveKey := fmt.Sprintf("threshold:%d:isolate_network:active", account.ID)
+	isolateDoneKey := fmt.Sprintf("threshold:%d:isolate_network:done", account.ID)
 	if !overThreshold {
-		_ = e.store.DeleteActionEvent(ctx, thresholdKey)
+		for _, k := range []string{
+			legacyThresholdKey,
+			fmt.Sprintf("threshold:%d:stop_and_notify:active", account.ID),
+			fmt.Sprintf("threshold:%d:notify_only:active", account.ID),
+		} {
+			_ = e.store.DeleteActionEvent(ctx, k)
+		}
+		if !hasIsoState {
+			_ = e.store.DeleteActionEvent(ctx, isolateActiveKey)
+			_ = e.store.DeleteActionEvent(ctx, isolateDoneKey)
+		}
+	}
+	restoreIsolation := func() error {
+		restoreAcct := account
+		if strings.TrimSpace(isoState.InstanceID) != "" {
+			restoreAcct.InstanceID = isoState.InstanceID
+		}
+		if strings.TrimSpace(isoState.RegionID) != "" {
+			restoreAcct.RegionID = isoState.RegionID
+		}
+		if restoreAcct.InstanceID == "" {
+			return nil
+		}
+		isolator, ok := e.provider.(aliyun.NetworkIsolator)
+		if !ok {
+			return nil
+		}
+		if isoState.Applied {
+			isoState.Applied = false
+			isIsolated = false
+			preCtx, preCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			saveErr := e.store.SaveNetworkIsolationState(preCtx, account.ID, isoState)
+			preCancel()
+			if saveErr != nil {
+				_ = e.store.AddLog(ctx, "error", fmt.Sprintf("恢复前清除隔离生效标记失败 [%s]: %v", masked(account.AccessKeyID), saveErr))
+				return saveErr
+			}
+		}
+		if restErr := isolator.RestoreInstanceNetwork(ctx, restoreAcct, secret, isoState); restErr != nil {
+			if !errors.Is(restErr, aliyun.ErrNoValidOriginalGroups) && aliyun.IsInstanceNotFoundError(restErr) {
+				dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				clrErr := e.store.ClearNetworkIsolationStateAndEvents(dbCtx, account.ID, isolateActiveKey, isolateDoneKey)
+				dbCancel()
+				if clrErr != nil {
+					_ = e.store.AddLog(ctx, "error", fmt.Sprintf("清理孤立隔离记录失败 [%s]: %v", masked(account.AccessKeyID), clrErr))
+					return clrErr
+				}
+				hasIsoState = false
+				isIsolated = false
+				targetChangedWhileIsolated = false
+				_ = e.store.AddLog(ctx, "info", fmt.Sprintf("原隔离实例 %s 已不存在，已清理孤立隔离记录。", restoreAcct.InstanceID))
+			} else {
+				_ = e.store.AddLog(ctx, "error", fmt.Sprintf("恢复实例公网安全组失败 [%s]: %v", masked(account.AccessKeyID), restErr))
+			}
+			return nil
+		}
+		dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		clrErr := e.store.ClearNetworkIsolationStateAndEvents(dbCtx, account.ID, isolateActiveKey, isolateDoneKey)
+		dbCancel()
+		if clrErr != nil {
+			_ = e.store.AddLog(ctx, "error", fmt.Sprintf("恢复公网安全组后清理本地状态失败 [%s]: %v", masked(account.AccessKeyID), clrErr))
+			return clrErr
+		}
+		hasIsoState = false
+		isIsolated = false
+		targetChangedWhileIsolated = false
+		actions = append(actions, "network_restored")
+		event := newEvent("threshold", "已恢复公网访问", fmt.Sprintf("账号 %s 流量回落至阈值以下（当前 %.2f GB）或策略/实例变更，已恢复原有安全组。", masked(account.AccessKeyID), traffic), account.ID, map[string]string{
+			"当前流量": fmt.Sprintf("%.2f GB", traffic), "实例": restoreAcct.InstanceID,
+		})
+		_ = e.store.AddOutbox(ctx, event, notify.EnabledChannels(config))
+		_ = e.store.AddLog(ctx, "info", event.Summary)
+		return nil
+	}
+	deferRestoreUntilStopped := config.ThresholdAction == "stop_and_notify" && !targetChangedWhileIsolated && (!polledTrafficOK || !polledDetailsOK || (overThreshold && status != domain.StatusStopped && status != domain.StatusStopping))
+	belowThresholdConfirmed := !overThreshold && due && polledTrafficOK
+	if (belowThresholdConfirmed || config.ThresholdAction != "isolate_network" || targetChangedWhileIsolated) && hasIsoState && !deferRestoreUntilStopped {
+		if clrErr := restoreIsolation(); clrErr != nil {
+			return "", clrErr
+		}
 	}
 	if !pooled && overThreshold && due {
+		if config.ThresholdAction == "stop_and_notify" && hasIsoState && !targetChangedWhileIsolated && (!polledDetailsOK || !polledTrafficOK) {
+			return "", errors.New("waiting for verified traffic and instance status before restoring isolation")
+		}
 		key := thresholdKey
 		recorded, recordErr := e.store.RecordActionEvent(ctx, key, account.ID, "threshold", "detected", fmt.Sprintf("%.2f%%", percentage))
 		if recordErr != nil {
 			return "", recordErr
 		}
+		if recorded && (config.ThresholdAction == "stop_and_notify" || config.ThresholdAction == "notify_only") {
+			if legacyDone, err := e.store.HasActionEvent(ctx, legacyThresholdKey); err == nil && legacyDone {
+				recorded = false
+			}
+		}
+		persistBeforeApply := func(next aliyun.IsolationState) error {
+			if hasIsoState {
+				if (isoState.InstanceID != "" && isoState.InstanceID != account.InstanceID) ||
+					(isoState.RegionID != "" && isoState.RegionID != account.RegionID) {
+					return errors.New("旧隔离实例尚未恢复，暂不覆盖其安全组快照")
+				}
+				if len(isoState.OriginalGroupIDs) > 0 {
+					next.OriginalGroupIDs = isoState.OriginalGroupIDs
+				}
+			}
+			next.Applied = false
+			persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := e.store.SaveNetworkIsolationState(persistCtx, account.ID, next); err != nil {
+				return err
+			}
+			isoState = next
+			hasIsoState = true
+			return nil
+		}
+		runIsolate := func() error {
+			if hasIsoState && ((isoState.InstanceID != "" && isoState.InstanceID != account.InstanceID) ||
+				(isoState.RegionID != "" && isoState.RegionID != account.RegionID)) {
+				return errors.New("旧隔离实例尚未恢复，暂不覆盖其安全组快照")
+			}
+			isolator, ok := e.provider.(aliyun.NetworkIsolator)
+			if !ok {
+				return errors.New("current provider does not support network isolation")
+			}
+			newState, isoErr := isolator.IsolateInstanceNetwork(ctx, account, secret, persistBeforeApply)
+			if isoErr != nil {
+				return isoErr
+			}
+			if hasIsoState && len(isoState.OriginalGroupIDs) > 0 {
+				newState.OriginalGroupIDs = isoState.OriginalGroupIDs
+			}
+			newState.Applied = !(unverifiedIsoPoll && !newState.IPv6Protected && strings.TrimSpace(account.PublicIPv6) == "")
+			persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := e.store.SaveNetworkIsolationState(persistCtx, account.ID, newState); err != nil {
+				return err
+			}
+			_, _ = e.store.RecordActionEvent(persistCtx, isolateDoneKey, account.ID, "threshold", "isolated", account.InstanceID)
+			isoState = newState
+			hasIsoState = true
+			needsIPv6Reconcile = strings.TrimSpace(account.PublicIPv6) != "" && !newState.IPv6Protected
+			isIsolated = newState.Applied && !needsIPv6Reconcile && (!unverifiedIsoPoll || newState.IPv6Protected)
+			return nil
+		}
 		if recorded {
-			if config.ThresholdAction == "stop_and_notify" && account.InstanceID != "" && status != domain.StatusStopped && status != domain.StatusStopping {
+			var actionErr error
+			var deferredRestoreAfterAlert bool
+			switch {
+			case config.ThresholdAction == "stop_and_notify" && account.InstanceID != "" && status != domain.StatusStopped && status != domain.StatusStopping:
 				effectiveShutdownMode := resolveShutdownMode(account, config)
 				if err = e.provider.ControlInstance(ctx, account, secret, "stop", effectiveShutdownMode); err != nil {
-					_ = e.store.DeleteActionEvent(ctx, key)
+					delCtx, delCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = e.store.DeleteActionEvent(delCtx, key)
+					delCancel()
 					return "", err
 				}
 				status = domain.StatusStopping
 				_ = e.store.UpdateRuntime(ctx, account.ID, traffic, status, time.Now().UTC())
 				actions = append(actions, "threshold_stop")
+				deferredRestoreAfterAlert = hasIsoState && !targetChangedWhileIsolated
+			case config.ThresholdAction == "isolate_network" && account.InstanceID != "":
+				if isoErr := runIsolate(); isoErr != nil {
+					actionErr = isoErr
+				} else {
+					actions = append(actions, "threshold_isolate")
+				}
 			}
-			event := newEvent("threshold", "流量阈值告警", fmt.Sprintf("账号 %s 的流量使用率达到 %.2f%%。", masked(account.AccessKeyID), percentage), account.ID, map[string]string{
+			details := map[string]string{
 				"当前流量": fmt.Sprintf("%.2f GB", traffic), "设定阈值": fmt.Sprintf("%d%%", config.TrafficThreshold), "实例状态": status,
-			})
-			_ = e.store.AddOutbox(ctx, event, notify.EnabledChannels(config))
-			_ = e.store.AddLog(ctx, "warning", event.Summary)
-		} else if (config.ContinuousFuse == nil || *config.ContinuousFuse) && !statusChangedBySchedule && config.ThresholdAction == "stop_and_notify" && account.InstanceID != "" && status == domain.StatusRunning {
-			// [cdt-pilot] Continuous fuse: re-stop over-threshold running instance (guards against Starting/Unknown/empty ID).
-			effectiveShutdownMode := resolveShutdownMode(account, config)
-			if err = e.provider.ControlInstance(ctx, account, secret, "stop", effectiveShutdownMode); err != nil {
-				return "", err
 			}
-			status = domain.StatusStopping
-			_ = e.store.UpdateRuntime(ctx, account.ID, traffic, status, time.Now().UTC())
-			actions = append(actions, "continuous_fuse_stop")
-			_ = e.store.AddLog(ctx, "warning", fmt.Sprintf("持续熔断保护：账号 %s 流量仍超阈值 (%.2f%%)，已再次发送停机指令。", masked(account.AccessKeyID), percentage))
+			if config.ThresholdAction == "isolate_network" {
+				if actionErr != nil {
+					details["隔离状态"] = "断网隔离失败: " + actionErr.Error()
+				} else if isIsolated {
+					details["隔离状态"] = "已切换至隔离安全组断网，实例保持运行以避免 EIP 闲置费"
+				}
+			}
+			event := newEvent("threshold", "流量阈值告警", fmt.Sprintf("账号 %s 的流量使用率达到 %.2f%%。", masked(account.AccessKeyID), percentage), account.ID, details)
+			dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			outboxErr := e.store.AddOutbox(dbCtx, event, notify.EnabledChannels(config))
+			_ = e.store.AddLog(dbCtx, "warning", event.Summary)
+			dbCancel()
+			if outboxErr != nil {
+				delCtx, delCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = e.store.DeleteActionEvent(delCtx, key)
+				delCancel()
+				if actionErr != nil {
+					return "", actionErr
+				}
+				return "", outboxErr
+			}
+			if actionErr != nil {
+				return "", actionErr
+			}
+			if deferredRestoreAfterAlert {
+				if clrErr := restoreIsolation(); clrErr != nil {
+					return "", clrErr
+				}
+			}
+		} else {
+			if continuousFuse && !statusChangedBySchedule && config.ThresholdAction == "stop_and_notify" && account.InstanceID != "" && status == domain.StatusRunning {
+				// [cdt-pilot] Continuous fuse: re-stop over-threshold running instance (guards against Starting/Unknown/empty ID).
+				effectiveShutdownMode := resolveShutdownMode(account, config)
+				if err = e.provider.ControlInstance(ctx, account, secret, "stop", effectiveShutdownMode); err != nil {
+					return "", err
+				}
+				status = domain.StatusStopping
+				_ = e.store.UpdateRuntime(ctx, account.ID, traffic, status, time.Now().UTC())
+				actions = append(actions, "continuous_fuse_stop")
+				_ = e.store.AddLog(ctx, "warning", fmt.Sprintf("持续熔断保护：账号 %s 流量仍超阈值 (%.2f%%)，已再次发送停机指令。", masked(account.AccessKeyID), percentage))
+				if hasIsoState && !targetChangedWhileIsolated {
+					if clrErr := restoreIsolation(); clrErr != nil {
+						return "", clrErr
+					}
+				}
+			} else if config.ThresholdAction == "isolate_network" && account.InstanceID != "" && (!isIsolated || needsIPv6Reconcile) {
+				isoDone, _ := e.store.HasActionEvent(ctx, isolateDoneKey)
+				if continuousFuse || !isoDone || (hasIsoState && !isoState.Applied) || needsIPv6Reconcile {
+					if isoErr := runIsolate(); isoErr != nil {
+						return "", isoErr
+					}
+					actions = append(actions, "threshold_isolate")
+					_ = e.store.AddLog(ctx, "warning", fmt.Sprintf("持续断网隔离保护：账号 %s 流量仍超阈值 (%.2f%%)，已切换至隔离安全组。", masked(account.AccessKeyID), percentage))
+				}
+			}
+		}
+	}
+
+	if deferredScheduledStart && ((polledTrafficOK && !overThreshold) || isIsolated) {
+		if polledTrafficOK {
+			account.TrafficUsed = traffic
+		}
+		var changed bool
+		var runErr error
+		if cronSchedule {
+			changed, runErr = e.executeCronScheduledAction(ctx, config, account, secret, "start", cronExpression, cronOccurrence)
+		} else {
+			changed, runErr = e.executeScheduledAction(ctx, config, account, secret, "start", now)
+		}
+		if runErr != nil {
+			return "", runErr
+		}
+		if changed {
+			actionLabel := "scheduled_start"
+			if cronSchedule {
+				actionLabel = "cron_start"
+			}
+			actions = append(actions, actionLabel)
+			status = domain.StatusStarting
+			statusChangedBySchedule = true
+			rtAt := time.Now().UTC()
+			if !polledTrafficOK {
+				rtAt = time.Unix(0, 0).UTC()
+			}
+			rtCtx, rtCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = e.store.UpdateRuntime(rtCtx, account.ID, traffic, status, rtAt)
+			rtCancel()
+			if slices.Contains(actions, "scheduled_start") && polledTrafficOK {
+				_ = e.store.RecordTrafficSnapshot(ctx, account.ID, scheduleCycleDate(now, account.StartTime, account.StopTime), "start", traffic, now.Format("15:04"))
+			}
 		}
 	}
 
 	effectiveKeepAlive := resolveKeepAlive(account, config)
-	if !pooled && effectiveKeepAlive && !overThreshold && !statusChangedBySchedule && status == domain.StatusStopped && (!usesSimpleSchedule(account) || inTimeRange(now.Format("15:04"), account.StartTime, account.StopTime)) {
+	belowThresholdVerified := !overThreshold && (!due || polledTrafficOK || config.ThresholdAction != "isolate_network")
+	allowKeepAliveTraffic := belowThresholdVerified || (config.ThresholdAction == "isolate_network" && isIsolated)
+	if !pooled && effectiveKeepAlive && allowKeepAliveTraffic && !statusChangedBySchedule && status == domain.StatusStopped && (!usesSimpleSchedule(account) || inTimeRange(now.Format("15:04"), account.StartTime, account.StopTime)) {
 		key := fmt.Sprintf("keepalive:%d:%s", account.ID, now.Format("200601021504"))
 		fresh, recordErr := e.store.RecordActionEvent(ctx, key, account.ID, "keepalive", "attempting", "")
 		if recordErr != nil {
@@ -537,7 +834,9 @@ func (e *Engine) executeScheduledAction(ctx context.Context, config domain.Confi
 	}
 	effectiveShutdownMode := resolveShutdownMode(account, config)
 	if err = e.provider.ControlInstance(ctx, account, secret, action, effectiveShutdownMode); err != nil {
-		_ = e.store.DeleteActionEvent(ctx, key)
+		delCtx, delCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = e.store.DeleteActionEvent(delCtx, key)
+		delCancel()
 		return false, err
 	}
 	status := domain.StatusStarting
@@ -560,7 +859,9 @@ func (e *Engine) executeCronScheduledAction(ctx context.Context, config domain.C
 		return false, err
 	}
 	if err = e.provider.ControlInstance(ctx, account, secret, action, resolveShutdownMode(account, config)); err != nil {
-		_ = e.store.DeleteActionEvent(ctx, key)
+		delCtx, delCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = e.store.DeleteActionEvent(delCtx, key)
+		delCancel()
 		return false, err
 	}
 	status := domain.StatusStarting

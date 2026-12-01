@@ -27,7 +27,7 @@ export type Config = {
   traffic_threshold: number
   enable_schedule_notification: boolean
   shutdown_mode: 'KeepCharging' | 'StopCharging'
-  threshold_action: 'stop_and_notify' | 'notify_only'
+  threshold_action: 'stop_and_notify' | 'isolate_network' | 'notify_only'
   continuous_fuse?: boolean // [cdt-pilot]
   keep_alive: boolean
   api_interval: number

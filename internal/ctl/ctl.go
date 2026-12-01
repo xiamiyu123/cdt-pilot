@@ -434,7 +434,7 @@ func (c *Client) cmdConfig(ctx context.Context, args []string) error {
 		fs.SetOutput(c.errOut)
 		threshold := fs.Int("threshold", -1, "Traffic threshold percentage (1-100)")
 		shutdownMode := fs.String("shutdown-mode", "", "StopCharging or KeepCharging")
-		thresholdAction := fs.String("threshold-action", "", "stop_and_notify or notify_only")
+		thresholdAction := fs.String("threshold-action", "", "stop_and_notify, isolate_network, or notify_only")
 		continuousFuse := fs.String("continuous-fuse", "", "true or false")
 		keepAlive := fs.String("keep-alive", "", "true or false")
 		apiInterval := fs.Int("api-interval", -1, "API poll interval seconds (>=30)")

@@ -174,7 +174,7 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 	if config.ShutdownMode != "KeepCharging" && config.ShutdownMode != "StopCharging" {
 		return errors.New("invalid shutdown mode")
 	}
-	if config.ThresholdAction != "stop_and_notify" && config.ThresholdAction != "notify_only" {
+	if config.ThresholdAction != "stop_and_notify" && config.ThresholdAction != "isolate_network" && config.ThresholdAction != "notify_only" {
 		return errors.New("invalid threshold action")
 	}
 	if config.APIInterval < minAPIIntervalSeconds || config.APIInterval > 86400 {
@@ -200,6 +200,15 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			return errors.New("administrator password is required")
 		}
 
+		if !setup {
+			var prevAction string
+			_ = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='threshold_action'`).Scan(&prevAction)
+			if prevAction != "" && prevAction != config.ThresholdAction {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM action_events WHERE type='threshold' AND ((event_key LIKE 'threshold:%:active' AND event_key NOT LIKE 'threshold:%:%:active') OR event_key LIKE ?)`, "threshold:%:"+config.ThresholdAction+":active"); err != nil {
+					return err
+				}
+			}
+		}
 		values := map[string]string{
 			"traffic_threshold":      strconv.Itoa(config.TrafficThreshold),
 			"enable_schedule_email":  strconv.FormatBool(config.EnableScheduleMail),
