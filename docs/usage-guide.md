@@ -175,7 +175,62 @@ Every switch executes:
 
 ---
 
-## 8. Backup & Upgrade
+## 8. Cutover Dry-Run & Debug Simulation Drill (`CDT_DEBUG=1`)
+
+Before turning on multi-account automation in production, or when validating Cloudflare DDNS, TCP port probes, and quota-exhaustion failover without burning 200 GB of real traffic, use the built-in `--dry-run` preview and gated `CDT_DEBUG=1` drill flow.
+
+### 8.1 Safe Pre-Flight Preview (`--dry-run`)
+
+`pool switch --dry-run` works even with `CDT_DEBUG` off. It inspects live member status, required IPv4/IPv6 families, TCP probe port, bound DDNS records, and threshold warnings **without** starting/stopping instances or writing DNS:
+
+```bash
+sudo cdt-pilot ctl pool switch 1 --to 2 --dry-run
+```
+
+### 8.2 Simulating Quota Exhaustion & Global Fuse Recovery
+
+1. **Temporarily enable `CDT_DEBUG=1`** in `/etc/cdt-pilot.env` and restart the service:
+   ```bash
+   echo 'CDT_DEBUG=1' | sudo tee -a /etc/cdt-pilot.env >/dev/null
+   sudo systemctl restart cdt-pilot.service
+   ```
+   > If testing stop / global-fuse on a single non-EIP ECS whose public IP must be preserved across reboot, temporarily set that account's `shutdown_mode` to `KeepCharging` during the drill.
+
+2. **Inject an in-memory traffic override** (auto-expires after `--ttl`, max `3600s`; SQLite statistics and charts remain untouched):
+   ```bash
+   # Simulate account #1 reaching 195 / 200 GB (>= 95% threshold)
+   sudo cdt-pilot ctl debug traffic-override 1 --gb 195 --ttl 600
+   sudo cdt-pilot ctl debug list
+
+   # Verify --dry-run detects threshold breach while ctl status still shows real SQLite usage
+   sudo cdt-pilot ctl pool switch 1 --to 1 --dry-run
+   sudo cdt-pilot ctl status
+   ```
+
+3. **Trigger pool evaluation** to verify real `relay` failover (or single-member Global Fuse -> `Stopped`), and check logs:
+   ```bash
+   sudo cdt-pilot ctl pool eval 1
+   sudo cdt-pilot ctl pool list
+   sudo cdt-pilot ctl logs list --limit 15
+   ```
+
+4. **Verify auto-recovery** by clearing the override and re-evaluating (simulates monthly quota reset -> `StartInstance` -> TCP probe -> Cloudflare DDNS sync):
+   ```bash
+   sudo cdt-pilot ctl debug clear 1
+   sudo cdt-pilot ctl pool eval 1
+   sudo cdt-pilot ctl ddns list
+   ```
+
+5. **Disable `CDT_DEBUG=1` immediately after the drill** and verify production gating:
+   ```bash
+   sudo sed -i '/^CDT_DEBUG=/d' /etc/cdt-pilot.env
+   sudo systemctl restart cdt-pilot.service
+   sudo cdt-pilot ctl debug list   # Expected: HTTP 404 (debug_disabled)
+   ```
+
+---
+
+## 9. Backup & Upgrade
 
 - Back up **both** `<data_dir>/data.sqlite` and `<data_dir>/master.key` together. Losing `master.key` makes encrypted Aliyun/Cloudflare/SMTP credentials unrecoverable.
 - Upgrading from `CDT-Monitor` (`v2.x`) to `CDT-Pilot` (`v2.1.0+`): stop the service, back up `data/`, replace the binary (or container image), and start — schema migrations for pools, DDNS, and Komari bindings run automatically on startup.

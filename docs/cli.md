@@ -202,7 +202,7 @@ cdt-pilot ctl pool delete 1
 
 ### 5b. `debug` (Simulated Cutover Testing)
 
-Requires `CDT_DEBUG=1` on the `cdt-pilot serve` process (returns `404 debug_disabled` when unset). Overrides exist **only in memory** with an auto-expiring TTL and never pollute SQLite traffic history.
+Requires `CDT_DEBUG=1` on the `cdt-pilot serve` process (returns `404 debug_disabled` when unset). Overrides exist **only in memory** with an auto-expiring TTL and never pollute SQLite traffic history. See the full end-to-end drill walkthrough in [`usage-guide.md`](usage-guide.md#8-cutover-dry-run--debug-simulation-drill-cdt_debug1).
 
 ```bash
 # Override account #1 observed traffic in memory to 195 GB (triggers relay/balance threshold)
