@@ -544,3 +544,50 @@ func TestBalanceRespectsDeltaFilterAndShiftDoesNotPingPong(t *testing.T) {
 		t.Fatalf("Shift must stay on active 1 when scheduled 2 fails, not ping-pong to 3: res=%+v err=%v", resShift, errShift)
 	}
 }
+
+func TestForceSwitch(t *testing.T) {
+	ctrl := newFakeController()
+	ctrl.statusByAcct[1] = "Running"
+	ctrl.statusByAcct[2] = "Stopped"
+	ctrl.ipByAcct[1] = "1.1.1.1"
+	ctrl.ipByAcct[2] = "2.2.2.2"
+
+	eng := NewEngine(ctrl, WithPollDelay(time.Millisecond), WithMaxWaitAttempts(1))
+	p := Pool{
+		ID:              80,
+		Name:            "Manual-Pool",
+		Mode:            ModeRelay,
+		Enabled:         true,
+		ActiveAccountID: 1,
+		StopStandby:     true,
+		Members: []Member{
+			{AccountID: 1, Position: 0, TrafficKnown: true, TrafficUsed: 10, Status: "Running", ShutdownMode: "StopCharging"},
+			{AccountID: 2, Position: 1, TrafficKnown: true, TrafficUsed: 20, Status: "Stopped", ShutdownMode: "StopCharging"},
+		},
+	}
+
+	// Non-member target returns error cleanly without mutating state.
+	if _, err := eng.ForceSwitch(context.Background(), p, 999); err == nil {
+		t.Fatal("expected error when switching to non-member account")
+	}
+
+	// Valid switch starts standby #2, syncs DNS to 2.2.2.2, stops previous #1, updates ActiveAccountID to 2.
+	res, err := eng.ForceSwitch(context.Background(), p, 2)
+	if err != nil {
+		t.Fatalf("ForceSwitch failed: %v", err)
+	}
+	if res.ActiveAccountID != 2 || res.Action != "manual_switch" {
+		t.Fatalf("unexpected ForceSwitch result: %+v", res)
+	}
+	if ctrl.statusByAcct[2] != "Running" || ctrl.statusByAcct[1] != "Stopped" || len(ctrl.dnsSynced) != 1 || ctrl.dnsSynced[0] != "2.2.2.2" {
+		t.Fatalf("unexpected infra state after ForceSwitch: s1=%s s2=%s dns=%v", ctrl.statusByAcct[1], ctrl.statusByAcct[2], ctrl.dnsSynced)
+	}
+
+	// Switching to already active & running account is a safe no-op.
+	p.ActiveAccountID = 2
+	p.Members[1].Status = "Running"
+	resNoop, err := eng.ForceSwitch(context.Background(), p, 2)
+	if err != nil || resNoop.Action != "none" {
+		t.Fatalf("expected no-op for already active target, got res=%+v err=%v", resNoop, err)
+	}
+}

@@ -35,7 +35,8 @@ cdt-pilot ctl [--url URL] [--token TOKEN] [--api-key KEY] [--env-file PATH] [--j
 | `setup` (`init`) | `status` / flags | Check initialization state or set initial web admin password |
 | `config` | `get`, `set` | Read or update global monitor, fuse, billing, and daily report settings |
 | `account` | `list`, `add`, `delete`, `start`, `stop`, `refresh` | Manage Aliyun CDT accounts & trigger ECS actions |
-| `pool` | `list`, `create`, `eval`, `delete` | Manage multi-account rotation pools (`relay`, `balance`, `shift`) |
+| `pool` | `list`, `create`, `eval`, `switch`, `delete` | Manage multi-account rotation pools (`relay`, `balance`, `shift`) |
+| `debug` | `list`, `traffic-override`, `clear` | Simulate traffic exhaustion in memory (`CDT_DEBUG=1` required) |
 | `ddns` | `list`, `add`, `sync`, `delete` | Manage Cloudflare DDNS `A`/`AAAA` bindings |
 | `komari` | `config`, `nodes`, `bindings`, `bind`, `unbind`, `sync` | Configure Komari connection & node traffic calibration |
 | `notify` | `email`, `telegram`, `test` | Configure notification channels and queue test messages |
@@ -192,9 +193,29 @@ cdt-pilot ctl pool create \
   --members 1:12,2:12 \
   --probe-port 443
 
-# Manually trigger evaluation / delete
+# Manually trigger evaluation / switch / delete
 cdt-pilot ctl pool eval 1
+cdt-pilot ctl pool switch 1 --to 2 --dry-run
+cdt-pilot ctl pool switch 1 --to 2
 cdt-pilot ctl pool delete 1
+```
+
+### 5b. `debug` (Simulated Cutover Testing)
+
+Requires `CDT_DEBUG=1` on the `cdt-pilot serve` process (returns `404 debug_disabled` when unset). Overrides exist **only in memory** with an auto-expiring TTL and never pollute SQLite traffic history.
+
+```bash
+# Override account #1 observed traffic in memory to 195 GB (triggers relay/balance threshold)
+cdt-pilot ctl debug traffic-override 1 --gb 195 --ttl 600
+
+# Verify pool switch dry-run or run pool evaluation
+cdt-pilot ctl pool switch 1 --to 2 --dry-run
+cdt-pilot ctl pool eval 1
+
+# List or clear overrides
+cdt-pilot ctl debug list
+cdt-pilot ctl debug clear 1
+cdt-pilot ctl debug clear all
 ```
 
 Flags for `pool create`:

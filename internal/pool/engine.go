@@ -370,6 +370,44 @@ func (e *Engine) Evaluate(ctx context.Context, p Pool, now time.Time) (Result, e
 	return res, nil
 }
 
+// ForceSwitch manually switches the active member of pool p to targetAccountID using
+// the same atomic handoff sequence (Start target -> Probe -> Sync DNS -> Stop previous/standby).
+func (e *Engine) ForceSwitch(ctx context.Context, p Pool, targetAccountID int64) (Result, error) {
+	res := Result{
+		ActiveAccountID: p.ActiveAccountID,
+		GlobalFused:     p.GlobalFused,
+		Action:          "none",
+		Failures:        make(map[int64]int, len(p.Members)),
+		LastEvalHourKey: p.LastEvalHourKey,
+	}
+	for _, m := range p.Members {
+		res.Failures[m.AccountID] = m.ConsecutiveFailures
+	}
+	target, ok := findMember(p.Members, targetAccountID)
+	if !ok {
+		return res, fmt.Errorf("account %d is not a member of pool %d", targetAccountID, p.ID)
+	}
+	if p.ActiveAccountID == targetAccountID && target.Status == "Running" {
+		res.Message = fmt.Sprintf("account %d is already active and running", targetAccountID)
+		return res, nil
+	}
+	if p.MaxStartFailures <= 0 {
+		p.MaxStartFailures = 3
+	}
+	switched, err := e.handoffToAny(ctx, p, []Member{target}, p.Members, p.ActiveAccountID, &res)
+	if err != nil {
+		return res, err
+	}
+	res.ActiveAccountID = switched.AccountID
+	res.GlobalFused = false
+	res.Action = "manual_switch"
+	res.Message = fmt.Sprintf("manual switch from %d to %d", p.ActiveAccountID, switched.AccountID)
+	e.ctrl.Notify(ctx, "pool_manual_switch", "流量池手动切换完成",
+		fmt.Sprintf("流量池 %s 已手动从 #%d 切换至 #%d。", p.Name, p.ActiveAccountID, switched.AccountID),
+		map[string]string{"流量池": p.Name, "原当班": fmt.Sprintf("#%d", p.ActiveAccountID), "新当班": fmt.Sprintf("#%d", switched.AccountID)})
+	return res, nil
+}
+
 func (e *Engine) candidateContext(parent context.Context) (context.Context, context.CancelFunc) {
 	if e.candidateTimeout > 0 {
 		return context.WithTimeout(parent, e.candidateTimeout)

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,31 @@ import (
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
+type TrafficOverride struct {
+	AccountID     int64     `json:"account_id"`
+	TrafficUsedGB float64   `json:"traffic_used_gb"`
+	ExpiresAt     time.Time `json:"expires_at"`
+}
+
+type SwitchPreview struct {
+	PoolID              int64    `json:"pool_id"`
+	PoolName            string   `json:"pool_name"`
+	Mode                string   `json:"mode"`
+	CurrentActiveID     int64    `json:"current_active_id"`
+	TargetAccountID     int64    `json:"target_account_id"`
+	TargetStatus        string   `json:"target_status"`
+	TargetTrafficUsedGB float64  `json:"target_traffic_used_gb"`
+	TargetMaxTrafficGB  float64  `json:"target_max_traffic_gb"`
+	TargetOverThreshold bool     `json:"target_over_threshold"`
+	RequiredIPv4        bool     `json:"required_ipv4"`
+	RequiredIPv6        bool     `json:"required_ipv6"`
+	ProbePort           int      `json:"probe_port"`
+	StopStandby         bool     `json:"stop_standby"`
+	DebugOverrideActive bool     `json:"debug_override_active"`
+	BoundDDNS           []string `json:"bound_ddns"`
+	Warnings            []string `json:"warnings"`
+}
+
 type Service struct {
 	store      *store.Store
 	aliyun     *aliyun.Client
@@ -29,25 +55,103 @@ type Service struct {
 	logger     *slog.Logger
 	ownerID    string
 
-	lockMu      sync.Mutex
-	poolLocks   map[int64]*sync.Mutex
-	poolCancels map[int64]context.CancelFunc
+	lockMu           sync.Mutex
+	poolLocks        map[int64]*sync.Mutex
+	poolCancels      map[int64]context.CancelFunc
+	debugMu          sync.RWMutex
+	trafficOverrides map[int64]TrafficOverride
 }
 
 func NewService(st *store.Store, ali *aliyun.Client, logger *slog.Logger) *Service {
 	host, _ := os.Hostname()
 	s := &Service{
-		store:       st,
-		aliyun:      ali,
-		ddnsClient:  ddns.NewCloudflareClient(),
-		komari:      komari.NewClient(),
-		logger:      logger,
-		ownerID:     fmt.Sprintf("pilot-%s-%d", host, os.Getpid()),
-		poolLocks:   make(map[int64]*sync.Mutex),
-		poolCancels: make(map[int64]context.CancelFunc),
+		store:            st,
+		aliyun:           ali,
+		ddnsClient:       ddns.NewCloudflareClient(),
+		komari:           komari.NewClient(),
+		logger:           logger,
+		ownerID:          fmt.Sprintf("pilot-%s-%d", host, os.Getpid()),
+		poolLocks:        make(map[int64]*sync.Mutex),
+		poolCancels:      make(map[int64]context.CancelFunc),
+		trafficOverrides: make(map[int64]TrafficOverride),
 	}
 	s.poolEngine = pool.NewEngine(s)
 	return s
+}
+
+// DebugEnabled returns true only when CDT_DEBUG is explicitly enabled.
+func (s *Service) DebugEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CDT_DEBUG"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) SetTrafficOverride(accountID int64, usedGB float64, ttl time.Duration) (TrafficOverride, error) {
+	if accountID <= 0 {
+		return TrafficOverride{}, errors.New("account_id must be positive")
+	}
+	if usedGB < 0 || math.IsNaN(usedGB) || math.IsInf(usedGB, 0) {
+		return TrafficOverride{}, errors.New("traffic_used_gb must be >= 0")
+	}
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	if ttl > 60*time.Minute {
+		ttl = 60 * time.Minute
+	}
+	ov := TrafficOverride{
+		AccountID:     accountID,
+		TrafficUsedGB: usedGB,
+		ExpiresAt:     time.Now().Add(ttl),
+	}
+	s.debugMu.Lock()
+	s.trafficOverrides[accountID] = ov
+	s.debugMu.Unlock()
+	return ov, nil
+}
+
+func (s *Service) ClearTrafficOverride(accountID int64) {
+	s.debugMu.Lock()
+	defer s.debugMu.Unlock()
+	if accountID <= 0 {
+		clear(s.trafficOverrides)
+		return
+	}
+	delete(s.trafficOverrides, accountID)
+}
+
+func (s *Service) ListTrafficOverrides() []TrafficOverride {
+	now := time.Now()
+	s.debugMu.Lock()
+	for id, ov := range s.trafficOverrides {
+		if !ov.ExpiresAt.After(now) {
+			delete(s.trafficOverrides, id)
+		}
+	}
+	out := make([]TrafficOverride, 0, len(s.trafficOverrides))
+	for _, ov := range s.trafficOverrides {
+		out = append(out, ov)
+	}
+	s.debugMu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].AccountID < out[j].AccountID })
+	return out
+}
+
+func (s *Service) activeTrafficOverride(accountID int64) (TrafficOverride, bool) {
+	if !s.DebugEnabled() {
+		return TrafficOverride{}, false
+	}
+	now := time.Now()
+	s.debugMu.RLock()
+	ov, ok := s.trafficOverrides[accountID]
+	s.debugMu.RUnlock()
+	if !ok || !ov.ExpiresAt.After(now) {
+		return TrafficOverride{}, false
+	}
+	return ov, true
 }
 
 func (s *Service) lockForPool(poolID int64) *sync.Mutex {
@@ -133,6 +237,86 @@ func (s *Service) EvaluatePoolAsync(poolID int64) {
 	}()
 }
 
+func (s *Service) loadPoolSnapshot(ctx context.Context, poolID int64) (*pool.Pool, *time.Location, []ddns.RecordConfig, map[int64]bool, error) {
+	cfg, err := s.store.GetConfig(ctx)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	loc, locErr := time.LoadLocation(cfg.Timezone)
+	if locErr != nil {
+		loc = time.FixedZone("CST", 8*3600)
+	}
+	pools, err := s.store.ListPools(ctx)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	var target *pool.Pool
+	for i := range pools {
+		if pools[i].ID == poolID {
+			target = &pools[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, nil, nil, nil, fmt.Errorf("pool %d not found", poolID)
+	}
+
+	acctMap := make(map[int64]domain.Account, len(cfg.Accounts))
+	for _, a := range cfg.Accounts {
+		acctMap[a.ID] = a
+	}
+
+	// Filter out soft-deleted accounts; require UpdatedAt != 0 so unpolled accounts are never treated as 0 GB.
+	liveMembers := make([]pool.Member, 0, len(target.Members))
+	overridden := make(map[int64]bool)
+	for _, m := range target.Members {
+		a, ok := acctMap[m.AccountID]
+		if !ok {
+			continue
+		}
+		m.TrafficKnown = !a.UpdatedAt.IsZero()
+		m.TrafficUsed = a.TrafficUsed
+		if ov, hasOv := s.activeTrafficOverride(m.AccountID); hasOv {
+			m.TrafficUsed = ov.TrafficUsedGB
+			m.TrafficKnown = true
+			overridden[m.AccountID] = true
+		}
+		m.MaxTraffic = a.MaxTraffic
+		m.Status = a.InstanceStatus
+		m.PublicIP = a.PublicIP
+		m.PublicIPv6 = a.PublicIPv6
+		m.ShutdownMode = a.ShutdownMode
+		if m.ShutdownMode == "" {
+			m.ShutdownMode = cfg.ShutdownMode
+		}
+		if m.TrafficKnown && a.MaxTraffic > 0 && (m.TrafficUsed/a.MaxTraffic)*100 >= float64(cfg.TrafficThreshold) {
+			m.OverThreshold = true
+		}
+		liveMembers = append(liveMembers, m)
+	}
+	target.Members = liveMembers
+
+	// Inspect bound enabled DDNS records to determine required address families (A/AAAA) & inherited ProbePort.
+	var boundDDNS []ddns.RecordConfig
+	if recs, rErr := s.store.ListDDNSRecords(ctx, false); rErr == nil {
+		for _, rec := range recs {
+			if !rec.Enabled || rec.TargetType != "pool" || rec.TargetID != target.ID {
+				continue
+			}
+			boundDDNS = append(boundDDNS, rec)
+			if rec.RecordType == "A" {
+				target.RequiredIPv4 = true
+			} else if rec.RecordType == "AAAA" {
+				target.RequiredIPv6 = true
+			}
+			if target.ProbePort == 0 && rec.ProbePort > 0 {
+				target.ProbePort = rec.ProbePort
+			}
+		}
+	}
+	return target, loc, boundDDNS, overridden, nil
+}
+
 func (s *Service) EvaluatePool(ctx context.Context, poolID int64) (pool.Result, error) {
 	mu := s.lockForPool(poolID)
 	mu.Lock()
@@ -149,82 +333,125 @@ func (s *Service) EvaluatePool(ctx context.Context, poolID int64) (pool.Result, 
 		s.lockMu.Unlock()
 	}()
 
-	cfg, err := s.store.GetConfig(evalCtx)
+	target, loc, _, _, err := s.loadPoolSnapshot(evalCtx, poolID)
 	if err != nil {
 		return pool.Result{}, err
-	}
-	loc, locErr := time.LoadLocation(cfg.Timezone)
-	if locErr != nil {
-		loc = time.FixedZone("CST", 8*3600)
-	}
-	pools, err := s.store.ListPools(evalCtx)
-	if err != nil {
-		return pool.Result{}, err
-	}
-	var target *pool.Pool
-	for i := range pools {
-		if pools[i].ID == poolID {
-			target = &pools[i]
-			break
-		}
-	}
-	if target == nil {
-		return pool.Result{}, fmt.Errorf("pool %d not found", poolID)
 	}
 	if !target.Enabled {
 		return pool.Result{ActiveAccountID: target.ActiveAccountID, Action: "none"}, nil
-	}
-
-	acctMap := make(map[int64]domain.Account, len(cfg.Accounts))
-	for _, a := range cfg.Accounts {
-		acctMap[a.ID] = a
-	}
-
-	// Filter out soft-deleted accounts; require UpdatedAt != 0 so unpolled accounts are never treated as 0 GB.
-	liveMembers := make([]pool.Member, 0, len(target.Members))
-	for _, m := range target.Members {
-		a, ok := acctMap[m.AccountID]
-		if !ok {
-			continue
-		}
-		m.TrafficKnown = !a.UpdatedAt.IsZero()
-		m.TrafficUsed = a.TrafficUsed
-		m.MaxTraffic = a.MaxTraffic
-		m.Status = a.InstanceStatus
-		m.PublicIP = a.PublicIP
-		m.PublicIPv6 = a.PublicIPv6
-		m.ShutdownMode = a.ShutdownMode
-		if m.ShutdownMode == "" {
-			m.ShutdownMode = cfg.ShutdownMode
-		}
-		if m.TrafficKnown && a.MaxTraffic > 0 && (a.TrafficUsed/a.MaxTraffic)*100 >= float64(cfg.TrafficThreshold) {
-			m.OverThreshold = true
-		}
-		liveMembers = append(liveMembers, m)
-	}
-	target.Members = liveMembers
-
-	// Inspect bound enabled DDNS records to determine required address families (A/AAAA) & inherited ProbePort.
-	if recs, rErr := s.store.ListDDNSRecords(evalCtx, false); rErr == nil {
-		for _, rec := range recs {
-			if !rec.Enabled || rec.TargetType != "pool" || rec.TargetID != target.ID {
-				continue
-			}
-			if rec.RecordType == "A" {
-				target.RequiredIPv4 = true
-			} else if rec.RecordType == "AAAA" {
-				target.RequiredIPv6 = true
-			}
-			if target.ProbePort == 0 && rec.ProbePort > 0 {
-				target.ProbePort = rec.ProbePort
-			}
-		}
 	}
 
 	prevActive := target.ActiveAccountID
 	res, err := s.poolEngine.Evaluate(evalCtx, *target, time.Now().In(loc))
 	switched := res.ActiveAccountID != prevActive && res.ActiveAccountID != 0
 	// Persist outcome using a bounded fresh context so an expired evalCtx never loses failure counts or state.
+	saveCtx, saveCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer saveCancel()
+	if saveErr := s.store.UpdatePoolRuntime(saveCtx, target.ID, res, switched); saveErr != nil {
+		s.logger.Warn("save pool runtime failed", "pool_id", target.ID, "error", saveErr)
+	}
+	if res.Message != "" {
+		_ = s.store.AddLog(saveCtx, "info", fmt.Sprintf("[Pool:%s] %s", target.Name, res.Message))
+	}
+	return res, err
+}
+
+func (s *Service) DryRunSwitchPool(ctx context.Context, poolID, targetAccountID int64) (SwitchPreview, error) {
+	if targetAccountID <= 0 {
+		return SwitchPreview{}, errors.New("target_account_id must be positive")
+	}
+	target, _, boundDDNS, overridden, err := s.loadPoolSnapshot(ctx, poolID)
+	if err != nil {
+		return SwitchPreview{}, err
+	}
+	var member *pool.Member
+	for i := range target.Members {
+		if target.Members[i].AccountID == targetAccountID {
+			member = &target.Members[i]
+			break
+		}
+	}
+	if member == nil {
+		return SwitchPreview{}, fmt.Errorf("account %d is not a live member of pool %d", targetAccountID, poolID)
+	}
+
+	ddnsNames := make([]string, 0, len(boundDDNS))
+	for _, rec := range boundDDNS {
+		ddnsNames = append(ddnsNames, fmt.Sprintf("%s (%s)", rec.Name, rec.RecordType))
+	}
+	warnings := make([]string, 0)
+	if target.ActiveAccountID == targetAccountID && member.Status == "Running" {
+		warnings = append(warnings, "目标账号已是当前运行中的当班机器")
+	}
+	if member.OverThreshold {
+		warnings = append(warnings, "目标账号当前流量已达到阈值")
+	}
+	if !member.TrafficKnown {
+		warnings = append(warnings, "目标账号尚未轮询过流量")
+	}
+	if member.Status == "Running" {
+		if target.RequiredIPv4 && member.PublicIP == "" {
+			warnings = append(warnings, "目标账号缺少所需 IPv4 地址")
+		}
+		if target.RequiredIPv6 && member.PublicIPv6 == "" {
+			warnings = append(warnings, "目标账号缺少所需 IPv6 地址")
+		}
+	}
+
+	return SwitchPreview{
+		PoolID:              target.ID,
+		PoolName:            target.Name,
+		Mode:                target.Mode,
+		CurrentActiveID:     target.ActiveAccountID,
+		TargetAccountID:     member.AccountID,
+		TargetStatus:        member.Status,
+		TargetTrafficUsedGB: member.TrafficUsed,
+		TargetMaxTrafficGB:  member.MaxTraffic,
+		TargetOverThreshold: member.OverThreshold,
+		RequiredIPv4:        target.RequiredIPv4,
+		RequiredIPv6:        target.RequiredIPv6,
+		ProbePort:           target.ProbePort,
+		StopStandby:         target.StopStandby,
+		DebugOverrideActive: len(overridden) > 0,
+		BoundDDNS:           ddnsNames,
+		Warnings:            warnings,
+	}, nil
+}
+
+func (s *Service) SwitchPoolAsync(poolID, targetAccountID int64) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+		defer cancel()
+		if _, err := s.SwitchPool(ctx, poolID, targetAccountID); err != nil {
+			s.logger.Warn("async switch pool failed", "pool_id", poolID, "target_account_id", targetAccountID, "error", err)
+		}
+	}()
+}
+
+func (s *Service) SwitchPool(ctx context.Context, poolID, targetAccountID int64) (pool.Result, error) {
+	mu := s.lockForPool(poolID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	evalCtx, evalCancel := context.WithCancel(ctx)
+	s.lockMu.Lock()
+	s.poolCancels[poolID] = evalCancel
+	s.lockMu.Unlock()
+	defer func() {
+		evalCancel()
+		s.lockMu.Lock()
+		delete(s.poolCancels, poolID)
+		s.lockMu.Unlock()
+	}()
+
+	target, _, _, _, err := s.loadPoolSnapshot(evalCtx, poolID)
+	if err != nil {
+		return pool.Result{}, err
+	}
+
+	prevActive := target.ActiveAccountID
+	res, err := s.poolEngine.ForceSwitch(evalCtx, *target, targetAccountID)
+	switched := res.ActiveAccountID != prevActive && res.ActiveAccountID != 0
 	saveCtx, saveCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer saveCancel()
 	if saveErr := s.store.UpdatePoolRuntime(saveCtx, target.ID, res, switched); saveErr != nil {

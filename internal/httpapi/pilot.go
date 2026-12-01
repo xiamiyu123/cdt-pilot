@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/wang4386/CDT-Monitor/internal/ddns"
 	"github.com/wang4386/CDT-Monitor/internal/komari"
@@ -22,6 +23,13 @@ func (s *Server) registerPilotRoutes(mux *http.ServeMux) {
 	mux.Handle("PUT /api/v1/pilot/pools/{id}", s.require("admin", http.HandlerFunc(s.pilotSavePool)))
 	mux.Handle("DELETE /api/v1/pilot/pools/{id}", s.require("admin", http.HandlerFunc(s.pilotDeletePool)))
 	mux.Handle("POST /api/v1/pilot/pools/{id}/evaluate", s.require("admin", http.HandlerFunc(s.pilotEvaluatePool)))
+	mux.Handle("POST /api/v1/pilot/pools/{id}/switch", s.require("admin", http.HandlerFunc(s.pilotSwitchPool)))
+
+	// Gated debug endpoints (only active when CDT_DEBUG=1)
+	mux.Handle("GET /api/v1/pilot/debug/traffic-overrides", s.require("admin", http.HandlerFunc(s.pilotListDebugTrafficOverrides)))
+	mux.Handle("POST /api/v1/pilot/debug/accounts/{id}/traffic-override", s.require("admin", http.HandlerFunc(s.pilotSetDebugTrafficOverride)))
+	mux.Handle("DELETE /api/v1/pilot/debug/accounts/{id}/traffic-override", s.require("admin", http.HandlerFunc(s.pilotClearDebugTrafficOverride)))
+	mux.Handle("DELETE /api/v1/pilot/debug/traffic-overrides", s.require("admin", http.HandlerFunc(s.pilotClearDebugTrafficOverrides)))
 
 	// Cloudflare DDNS records
 	mux.Handle("GET /api/v1/pilot/ddns", s.require("admin", http.HandlerFunc(s.pilotListDDNS)))
@@ -116,6 +124,104 @@ func (s *Server) pilotEvaluatePool(w http.ResponseWriter, r *http.Request) {
 		"accepted": true,
 		"message":  "已提交后台评估，执行详情可在动作日志查看",
 	})
+}
+
+func (s *Server) pilotSwitchPool(w http.ResponseWriter, r *http.Request) {
+	if s.pilot == nil {
+		writeError(w, http.StatusServiceUnavailable, "pilot_unavailable", "调度服务未启动")
+		return
+	}
+	id, ok := pathInt64(w, r, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		TargetAccountID int64 `json:"target_account_id"`
+		DryRun          bool  `json:"dry_run"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	preview, err := s.pilot.DryRunSwitchPool(r.Context(), id, req.TargetAccountID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_switch_target", err.Error())
+		return
+	}
+	if req.DryRun {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"dry_run": true,
+			"preview": preview,
+		})
+		return
+	}
+	s.pilot.SwitchPoolAsync(id, req.TargetAccountID)
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"accepted": true,
+		"preview":  preview,
+		"message":  "已提交后台切换，执行详情可在动作日志查看",
+	})
+}
+
+func (s *Server) requirePilotDebug(w http.ResponseWriter) bool {
+	if s.pilot == nil || !s.pilot.DebugEnabled() {
+		writeError(w, http.StatusNotFound, "debug_disabled", "调试接口未启用（需设置 CDT_DEBUG=1）")
+		return false
+	}
+	return true
+}
+
+func (s *Server) pilotListDebugTrafficOverrides(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePilotDebug(w) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"overrides": s.pilot.ListTrafficOverrides(),
+	})
+}
+
+func (s *Server) pilotSetDebugTrafficOverride(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePilotDebug(w) {
+		return
+	}
+	id, ok := pathInt64(w, r, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		TrafficUsedGB float64 `json:"traffic_used_gb"`
+		TTLSeconds    int     `json:"ttl_seconds"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	ov, err := s.pilot.SetTrafficOverride(id, req.TrafficUsedGB, time.Duration(req.TTLSeconds)*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_traffic_override", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ov)
+}
+
+func (s *Server) pilotClearDebugTrafficOverride(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePilotDebug(w) {
+		return
+	}
+	id, ok := pathInt64(w, r, "id")
+	if !ok {
+		return
+	}
+	s.pilot.ClearTrafficOverride(id)
+	writeJSON(w, http.StatusOK, map[string]any{"cleared": true, "account_id": id})
+}
+
+func (s *Server) pilotClearDebugTrafficOverrides(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePilotDebug(w) {
+		return
+	}
+	s.pilot.ClearTrafficOverride(0)
+	writeJSON(w, http.StatusOK, map[string]any{"cleared_all": true})
 }
 
 func (s *Server) pilotListDDNS(w http.ResponseWriter, r *http.Request) {

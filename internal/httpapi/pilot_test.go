@@ -10,6 +10,9 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/wang4386/CDT-Monitor/internal/aliyun"
+	"github.com/wang4386/CDT-Monitor/internal/domain"
+	"github.com/wang4386/CDT-Monitor/internal/pilot"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
@@ -119,5 +122,110 @@ func TestPilotPluginAuthAndCRUD(t *testing.T) {
 	reloaded, _ := st.GetConfig(t.Context())
 	if reloaded.ContinuousFuse == nil || *reloaded.ContinuousFuse {
 		t.Fatalf("continuous_fuse=false was clobbered when omitted: %+v", reloaded.ContinuousFuse)
+	}
+}
+
+func TestPilotSwitchDryRunAndDebugTrafficOverride(t *testing.T) {
+	t.Setenv("CDT_PLUGIN_TOKEN", "super-secret-loopback-token")
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := t.Context()
+	if err := st.SaveConfig(ctx, domain.Config{
+		TrafficThreshold: 95,
+		ShutdownMode:     "StopCharging",
+		ThresholdAction:  "stop_and_notify",
+		APIInterval:      60,
+		Timezone:         "Asia/Shanghai",
+		Accounts: []domain.Account{
+			{AccessKeyID: "LTAI-1", AccessKeySecret: "sec-1", RegionID: "cn-hongkong", InstanceID: "i-1", MaxTraffic: 200, SiteType: "china", Remark: "HK-1"},
+			{AccessKeyID: "LTAI-2", AccessKeySecret: "sec-2", RegionID: "cn-hongkong", InstanceID: "i-2", MaxTraffic: 200, SiteType: "china", Remark: "HK-2"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := New(st, nil, fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}, logger)
+	ps := pilot.NewService(st, aliyun.NewClient(), logger)
+	srv.SetPilotService(ps)
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		var rBody io.Reader
+		if body != "" {
+			rBody = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rBody)
+		req.RemoteAddr = "127.0.0.1:43210"
+		req.Header.Set("X-Plugin-Token", "super-secret-loopback-token")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := doReq(http.MethodPost, "/api/v1/pilot/pools", `{"name":"P1","mode":"relay","enabled":true,"stop_standby":true,"probe_port":443,"members":[{"account_id":1,"position":0},{"account_id":2,"position":1}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("create pool failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/api/v1/pilot/ddns", `{"name":"hk.example.com","zone_id":"z1","api_token":"tok","record_type":"A","ttl":60,"target_type":"pool","target_id":1,"enabled":true}`); rec.Code != http.StatusOK {
+		t.Fatalf("create ddns failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Debug endpoints MUST return 404 when CDT_DEBUG is unset.
+	if rec := doReq(http.MethodGet, "/api/v1/pilot/debug/traffic-overrides", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when CDT_DEBUG unset, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/api/v1/pilot/debug/accounts/2/traffic-override", `{"traffic_used_gb":195,"ttl_seconds":300}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on override POST when CDT_DEBUG unset, got %d", rec.Code)
+	}
+
+	// Enable CDT_DEBUG=1 and verify override works in memory without mutating SQLite.
+	t.Setenv("CDT_DEBUG", "1")
+	if rec := doReq(http.MethodPost, "/api/v1/pilot/debug/accounts/2/traffic-override", `{"traffic_used_gb":195,"ttl_seconds":300}`); rec.Code != http.StatusOK {
+		t.Fatalf("override POST failed with CDT_DEBUG=1: %d %s", rec.Code, rec.Body.String())
+	}
+
+	recDry := doReq(http.MethodPost, "/api/v1/pilot/pools/1/switch", `{"target_account_id":2,"dry_run":true}`)
+	if recDry.Code != http.StatusOK {
+		t.Fatalf("dry_run switch failed: %d %s", recDry.Code, recDry.Body.String())
+	}
+	var dryResp struct {
+		DryRun  bool                `json:"dry_run"`
+		Preview pilot.SwitchPreview `json:"preview"`
+	}
+	if err := json.Unmarshal(recDry.Body.Bytes(), &dryResp); err != nil {
+		t.Fatal(err)
+	}
+	if !dryResp.DryRun || dryResp.Preview.TargetAccountID != 2 || !dryResp.Preview.TargetOverThreshold || !dryResp.Preview.DebugOverrideActive {
+		t.Fatalf("unexpected dry-run preview: %+v", dryResp)
+	}
+	if len(dryResp.Preview.BoundDDNS) != 1 || dryResp.Preview.BoundDDNS[0] != "hk.example.com (A)" {
+		t.Fatalf("expected bound DDNS in preview, got %+v", dryResp.Preview.BoundDDNS)
+	}
+
+	// Stored SQLite traffic_used for account 2 must remain 0.
+	cfgAfter, _ := st.GetConfig(ctx)
+	if cfgAfter.Accounts[1].TrafficUsed != 0 {
+		t.Fatalf("debug override mutated persisted traffic_used: %v", cfgAfter.Accounts[1].TrafficUsed)
+	}
+
+	// Switching to non-member returns 400.
+	if recBad := doReq(http.MethodPost, "/api/v1/pilot/pools/1/switch", `{"target_account_id":99,"dry_run":true}`); recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-member switch, got %d", recBad.Code)
+	}
+
+	// Clearing override works.
+	if recClr := doReq(http.MethodDelete, "/api/v1/pilot/debug/accounts/2/traffic-override", ""); recClr.Code != http.StatusOK {
+		t.Fatalf("clear override failed: %d %s", recClr.Code, recClr.Body.String())
+	}
+	listRec := doReq(http.MethodGet, "/api/v1/pilot/debug/traffic-overrides", "")
+	if !strings.Contains(listRec.Body.String(), `"overrides":[]`) {
+		t.Fatalf("expected empty overrides after clear, got %s", listRec.Body.String())
 	}
 }

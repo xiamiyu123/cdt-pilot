@@ -274,3 +274,66 @@ func TestCtlSetupGeneratePassword(t *testing.T) {
 		t.Fatalf("expected initialized=true after --generate, got %v (err=%v)", initialized, err)
 	}
 }
+
+func TestCtlPoolSwitchDryRunAndDebugOverride(t *testing.T) {
+	t.Setenv("CDT_PLUGIN_TOKEN", "cli-test-secret-token")
+	t.Setenv("CDT_DEBUG", "1")
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	provider := aliyun.NewClient()
+	eng := engine.New(st, provider, notify.New(), logger, 1)
+	apiSrv := httpapi.New(st, eng, fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}, logger)
+	apiSrv.SetPilotService(pilot.NewService(st, provider, logger))
+
+	ts := httptest.NewServer(apiSrv.Handler())
+	defer ts.Close()
+
+	envFile := filepath.Join(t.TempDir(), "cdt-pilot.env")
+	listenAddr := strings.TrimPrefix(ts.URL, "http://")
+	if err := os.WriteFile(envFile, []byte("CDT_LISTEN="+listenAddr+"\nCDT_PLUGIN_TOKEN=cli-test-secret-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(args ...string) string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		full := append([]string{"--env-file", envFile}, args...)
+		if err := ctl.Run(context.Background(), full, ctl.Options{
+			HTTPClient: ts.Client(),
+			Stdout:     &out,
+			Stderr:     &errOut,
+		}); err != nil {
+			t.Fatalf("ctl %v failed: %v (stdout=%s stderr=%s)", args, err, out.String(), errOut.String())
+		}
+		return out.String()
+	}
+
+	run("account", "add", "--ak", "LTAI-1", "--sk", "sec-1", "--region", "cn-hongkong", "--instance", "i-1", "--remark", "HK-1")
+	run("account", "add", "--ak", "LTAI-2", "--sk", "sec-2", "--region", "cn-hongkong", "--instance", "i-2", "--remark", "HK-2")
+	run("pool", "create", "--name", "HK-Test", "--mode", "relay", "--members", "1,2", "--probe-port", "22")
+
+	ovOut := run("debug", "traffic-override", "2", "--gb", "195", "--ttl", "300")
+	if !strings.Contains(ovOut, "195.00 GB") {
+		t.Fatalf("unexpected override output: %q", ovOut)
+	}
+	listOut := run("debug", "list")
+	if !strings.Contains(listOut, "#2") || !strings.Contains(listOut, "195.00") {
+		t.Fatalf("unexpected debug list output: %q", listOut)
+	}
+
+	swOut := run("pool", "switch", "1", "--to", "2", "--dry-run")
+	if !strings.Contains(swOut, "dry-run preview") || !strings.Contains(swOut, "over=true") || !strings.Contains(swOut, "debug_override=true") {
+		t.Fatalf("unexpected dry-run output: %q", swOut)
+	}
+
+	clrOut := run("debug", "clear", "2")
+	if !strings.Contains(clrOut, "Cleared debug traffic override for account #2") {
+		t.Fatalf("unexpected clear output: %q", clrOut)
+	}
+}

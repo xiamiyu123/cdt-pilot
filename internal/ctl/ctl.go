@@ -143,6 +143,8 @@ func Run(ctx context.Context, args []string, opts ...Options) error {
 		return c.cmdAccount(ctx, rest[1:])
 	case "pool", "pools":
 		return c.cmdPool(ctx, rest[1:])
+	case "debug":
+		return c.cmdDebug(ctx, rest[1:])
 	case "ddns":
 		return c.cmdDDNS(ctx, rest[1:])
 	case "komari":
@@ -167,7 +169,8 @@ Commands:
                                  Check or complete initial admin password setup
   config   get | set             Read or update global monitor/fuse/schedule settings
   account  list|add|delete|start|stop|refresh
-  pool     list|create|eval|delete
+  pool     list|create|eval|switch|delete
+  debug    list|traffic-override|clear (requires CDT_DEBUG=1 on server)
   ddns     list|add|sync|delete
   komari   config|nodes|bindings|bind|unbind|sync
   notify   email|telegram|test
@@ -751,6 +754,64 @@ func (c *Client) cmdPool(ctx context.Context, args []string) error {
 		fmt.Fprintf(c.out, "Pool #%s evaluation queued.\n", rest[0])
 		return nil
 
+	case "switch":
+		if len(rest) < 1 || strings.HasPrefix(rest[0], "-") {
+			return errors.New("usage: pool switch <pool_id> --to <account_id> [--dry-run]")
+		}
+		poolID := rest[0]
+		fs := flag.NewFlagSet("pool switch", flag.ContinueOnError)
+		fs.SetOutput(c.errOut)
+		toAcct := fs.Int64("to", 0, "Target account ID in pool (required)")
+		dryRun := fs.Bool("dry-run", false, "Preview cutover readiness without starting/stopping VMs or writing DNS")
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if *toAcct <= 0 {
+			return errors.New("--to <account_id> is required")
+		}
+		var out struct {
+			DryRun  bool `json:"dry_run"`
+			Preview struct {
+				PoolID              int64    `json:"pool_id"`
+				PoolName            string   `json:"pool_name"`
+				CurrentActiveID     int64    `json:"current_active_id"`
+				TargetAccountID     int64    `json:"target_account_id"`
+				TargetStatus        string   `json:"target_status"`
+				TargetTrafficUsedGB float64  `json:"target_traffic_used_gb"`
+				TargetMaxTrafficGB  float64  `json:"target_max_traffic_gb"`
+				TargetOverThreshold bool     `json:"target_over_threshold"`
+				ProbePort           int      `json:"probe_port"`
+				StopStandby         bool     `json:"stop_standby"`
+				DebugOverrideActive bool     `json:"debug_override_active"`
+				BoundDDNS           []string `json:"bound_ddns"`
+				Warnings            []string `json:"warnings"`
+			} `json:"preview"`
+		}
+		raw, err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/api/v1/pilot/pools/%s/switch", poolID), map[string]any{
+			"target_account_id": *toAcct,
+			"dry_run":           *dryRun,
+		}, &out)
+		if err != nil {
+			return err
+		}
+		if c.jsonOut {
+			return c.printRawJSON(raw)
+		}
+		p := out.Preview
+		mode := "queued"
+		if out.DryRun {
+			mode = "dry-run preview"
+		}
+		fmt.Fprintf(c.out, "Pool #%d (%s) switch #%d -> #%d (%s): target_status=%s traffic=%.2f/%.0fGB over=%v probe_port=%d stop_standby=%v debug_override=%v\n",
+			p.PoolID, p.PoolName, p.CurrentActiveID, p.TargetAccountID, mode, p.TargetStatus, p.TargetTrafficUsedGB, p.TargetMaxTrafficGB, p.TargetOverThreshold, p.ProbePort, p.StopStandby, p.DebugOverrideActive)
+		if len(p.BoundDDNS) > 0 {
+			fmt.Fprintf(c.out, "  DDNS: %s\n", strings.Join(p.BoundDDNS, ", "))
+		}
+		for _, w := range p.Warnings {
+			fmt.Fprintf(c.out, "  Warning: %s\n", w)
+		}
+		return nil
+
 	case "delete", "rm":
 		if len(rest) < 1 {
 			return errors.New("usage: pool delete <id>")
@@ -767,6 +828,86 @@ func (c *Client) cmdPool(ctx context.Context, args []string) error {
 
 	default:
 		return fmt.Errorf("unknown pool subcommand: %s", sub)
+	}
+}
+
+// --- debug (requires CDT_DEBUG=1 on server) ---
+
+func (c *Client) cmdDebug(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		args = []string{"list"}
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "list":
+		var resp struct {
+			Overrides []struct {
+				AccountID     int64     `json:"account_id"`
+				TrafficUsedGB float64   `json:"traffic_used_gb"`
+				ExpiresAt     time.Time `json:"expires_at"`
+			} `json:"overrides"`
+		}
+		raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/pilot/debug/traffic-overrides", nil, &resp)
+		if err != nil {
+			return err
+		}
+		if c.jsonOut {
+			return c.printRawJSON(raw)
+		}
+		tw := tabwriter.NewWriter(c.out, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "ACCOUNT\tOVERRIDE_USED(GB)\tEXPIRES_AT")
+		for _, o := range resp.Overrides {
+			fmt.Fprintf(tw, "#%d\t%.2f\t%s\n", o.AccountID, o.TrafficUsedGB, o.ExpiresAt.Local().Format("15:04:05"))
+		}
+		return tw.Flush()
+
+	case "traffic-override":
+		if len(rest) < 1 || strings.HasPrefix(rest[0], "-") {
+			return errors.New("usage: debug traffic-override <account_id> --gb <float> [--ttl 600]")
+		}
+		acctID := rest[0]
+		fs := flag.NewFlagSet("debug traffic-override", flag.ContinueOnError)
+		fs.SetOutput(c.errOut)
+		gb := fs.Float64("gb", -1, "Simulated traffic_used in GB (>= 0, required)")
+		ttl := fs.Int("ttl", 600, "Override TTL in seconds (default 600, max 3600)")
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if *gb < 0 {
+			return errors.New("--gb >= 0 is required")
+		}
+		raw, err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/api/v1/pilot/debug/accounts/%s/traffic-override", acctID), map[string]any{
+			"traffic_used_gb": *gb,
+			"ttl_seconds":     *ttl,
+		}, nil)
+		if err != nil {
+			return err
+		}
+		if c.jsonOut {
+			return c.printRawJSON(raw)
+		}
+		fmt.Fprintf(c.out, "Debug traffic override set for account #%s (%.2f GB, ttl=%ds).\n", acctID, *gb, *ttl)
+		return nil
+
+	case "clear":
+		endpoint := "/api/v1/pilot/debug/traffic-overrides"
+		msg := "Cleared all debug traffic overrides."
+		if len(rest) > 0 && rest[0] != "all" {
+			endpoint = fmt.Sprintf("/api/v1/pilot/debug/accounts/%s/traffic-override", rest[0])
+			msg = fmt.Sprintf("Cleared debug traffic override for account #%s.", rest[0])
+		}
+		raw, err := c.doJSON(ctx, http.MethodDelete, endpoint, nil, nil)
+		if err != nil {
+			return err
+		}
+		if c.jsonOut {
+			return c.printRawJSON(raw)
+		}
+		fmt.Fprintln(c.out, msg)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown debug subcommand: %s (expected list|traffic-override|clear)", sub)
 	}
 }
 
