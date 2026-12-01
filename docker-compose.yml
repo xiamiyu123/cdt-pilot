@@ -1,7 +1,7 @@
 services:
-  cdt-monitor:
-    image: ghcr.io/wang4386/cdt-monitor:latest
-    container_name: cdt-monitor
+  cdt-pilot:
+    image: ghcr.io/xiamiyu123/cdt-pilot:latest
+    container_name: cdt-pilot
     restart: unless-stopped
     init: true
     ports:
@@ -14,7 +14,7 @@ services:
     volumes:
       - cdt-data:/data
     healthcheck:
-      test: ["CMD", "/cdt-monitor", "healthcheck"]
+      test: ["CMD", "/cdt-pilot", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3

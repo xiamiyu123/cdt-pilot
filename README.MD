@@ -3,7 +3,8 @@
 > **基于 [`wang4386/CDT-Monitor`](https://github.com/wang4386/CDT-Monitor) 的开源增强分支（MIT License）**  
 > 在完整保留独立 Go 单二进制面板的基础上，新增 **多账号流量池自动轮替（接力耗尽 / 流量均衡 / 联合换班）**、**Cloudflare DDNS 自动切流（含可选 TCP 探活）**、**防超额安全加固** 以及 **Komari v1.6+ 原生融合插件**。
 >
-> 开源版权与上游致谢详见 [`NOTICE.md`](NOTICE.md)（融合借鉴了 `CDT-Monitor`、`BeacherZ/cdt-management` 与 `komari-monitor/komari`）。
+> 开源版权与上游致谢详见 [`NOTICE.md`](NOTICE.md)（融合借鉴了 `CDT-Monitor`、`BeacherZ/cdt-management` 与 `komari-monitor/komari`）。  
+> **文档导航**：[`使用与部署指南`](docs/usage-guide.md) · [`CLI 控制面文档`](docs/cli.md) · [`更新日志 (CHANGELOG)`](CHANGELOG.md) · [`架构分析`](docs/architecture-analysis.md)
 
 ## CDT-Pilot 新增核心特性
 
@@ -24,10 +25,11 @@
    - **独立面板优先 + Komari 无缝联动**：既可作为独立 HTTPS 控制台（如 `https://cdt.example.com`）运行，也可通过原生插件挂载到 Komari Admin 侧边栏（`X-Plugin-Token` 回环免二次登录）。
    - **公开状态页 100% 原生视觉**：不向 Komari 公开页面注入外来 HTML，而是调用 Komari 原生 `admin:calibrateClientTraffic`（及可选月限额同步），用阿里云 CDT 官方精确流量校准绑定节点的原生流量进度条。
 5. **完整命令行控制面（`cdt-pilot ctl`）**
-   - 自动读取本机 `/etc/cdt-pilot.env`（或通过 `--url` / `--token` / `--api-key` 远程连接），支持 `--json` 输出供脚本与自动化代理调用：
+   - 自动读取本机 `/etc/cdt-pilot.env`（或通过 `--url` / `--token` / `--api-key` 远程连接），支持 `--json` 输出与无头首次初始化；完整命令手册见 [`docs/cli.md`](docs/cli.md)：
      ```bash
+     cdt-pilot ctl setup status && cdt-pilot ctl setup --generate
      cdt-pilot ctl status
-     cdt-pilot ctl config set --threshold 95 --continuous-fuse true --shutdown-mode StopCharging
+     cdt-pilot ctl config set --api-interval 60 --threshold 95 --continuous-fuse true --shutdown-mode StopCharging
      cdt-pilot ctl account add --ak LTAIxxx --sk xxx --region cn-hongkong --instance i-xxx --remark HK-1
      cdt-pilot ctl account start 1 && cdt-pilot ctl account refresh all
      cdt-pilot ctl pool create --name HK-Pool --mode relay --members 1,2 --probe-port 443
@@ -122,9 +124,9 @@ Go HTTP API ──► SQLite WAL 状态快照
 
 ```yaml
 services:
-  cdt-monitor:
-    image: ghcr.io/wang4386/cdt-monitor:latest
-    container_name: cdt-monitor
+  cdt-pilot:
+    image: ghcr.io/xiamiyu123/cdt-pilot:latest
+    container_name: cdt-pilot
     restart: unless-stopped
     init: true
     ports:
@@ -145,42 +147,36 @@ volumes:
 
 ```bash
 docker compose up -d
-docker compose logs -f cdt-monitor
+docker compose logs -f cdt-pilot
 ```
 
-浏览器访问 `http://服务器地址:43210`，首次访问会进入安全安装向导。
+浏览器访问 `http://服务器地址:43210`，首次访问会进入安全安装向导（详情见 [`docs/usage-guide.md`](docs/usage-guide.md)）。
 
 ### Docker CLI
 
 ```bash
 docker run -d \
-  --name cdt-monitor \
+  --name cdt-pilot \
   --restart unless-stopped \
   -p 43210:8080 \
   -v cdt-data:/data \
-  ghcr.io/wang4386/cdt-monitor:latest
-```
-
-Docker Hub 用户也可以使用：
-
-```text
-qninq/cdt-monitor:latest
+  ghcr.io/xiamiyu123/cdt-pilot:latest
 ```
 
 运行镜像使用非 root 用户和 `scratch` 基础层，不包含 Nginx、PHP-FPM、Cron、shell 或包管理器。HTTPS 请求所需的 CA 证书会单独复制进镜像。
 
 ## 二进制安装
 
-从 GitHub Releases 下载对应平台压缩包，解压后运行：
+从 [GitHub Releases](https://github.com/xiamiyu123/cdt-pilot/releases) 下载对应平台压缩包，解压后运行：
 
 ```bash
-./cdt-monitor serve --data ./data --listen :8080
+./cdt-pilot serve --data ./data --listen :8080
 ```
 
 Windows：
 
 ```powershell
-.\cdt-monitor.exe serve --data .\data --listen :8080
+.\cdt-pilot.exe serve --data .\data --listen :8080
 ```
 
 支持的命令：
@@ -188,6 +184,7 @@ Windows：
 | 命令 | 用途 |
 | --- | --- |
 | `serve` | 启动 Web、调度器和 Worker，默认命令 |
+| `ctl` | 命令行控制面（账号/号池/DDNS/Komari/初始化等，详见 [`docs/cli.md`](docs/cli.md)） |
 | `run-once` | 创建一轮监控任务并等待执行结束 |
 | `migrate` | 执行数据库迁移并退出 |
 | `version` | 输出版本、Commit 和平台 |
@@ -200,6 +197,8 @@ Windows：
 | `CDT_DATA_DIR` | `./data` | SQLite 和 `master.key` 所在目录 |
 | `CDT_LISTEN` | `:8080` | HTTP 监听地址 |
 | `CDT_WORKERS` | `4` | 后台任务并发数 |
+| `CDT_PLUGIN_TOKEN` | 空 | 回环免登录密钥（供 Komari 插件与本机 `ctl` 使用） |
+| `CDT_TRUSTED_PROXIES` | 空（仅信任回环） | 显式信任的反向代理 IP/CIDR 列表（用于解析转发头） |
 | `TZ` | 系统时区 | 容器环境时区；业务时区以控制台设置为准 |
 
 ## 从 PHP 版本升级
@@ -299,17 +298,16 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o cdt-monitor ./cmd/cdt-monit
 
 | Workflow | 触发条件 | 输出 |
 | --- | --- | --- |
-| `CI` | `dev`/`main` push、PR | 前端构建、Go race test、vet、Linux build |
-| `Automatic Release` | `main` push 或手动 | 自动计算 patch 版本、创建 tag 并调用正式发布流程 |
-| `Release Binaries` | 自动发布、`v*.*.*` tag 或手动 | Linux/Windows/macOS 二进制、SHA-256 校验和及 GitHub Release |
-| `Container Images` | `dev`/`main`/tag | 同时发布 GHCR 与 Docker Hub 的 linux/amd64、linux/arm64 镜像 |
-| `Android Widget` | 仅手动触发 | Android 原型 APK/AAB workflow artifact |
+| `CI` | `dev`/`main` push、PR、手动 | 前端构建、Komari 插件契约测试、Go race test、vet、Linux 双架构编译 |
+| `Automatic Release` | 手动 `workflow_dispatch` | 计算版本号或指定 Tag、创建注释 Tag 并联动发布二进制与容器镜像 |
+| `Release Binaries` | `v*.*.*` tag、自动发布或手动 | 7 平台二进制归档、`cdt-pilot-komari-plugin` 压缩包、`SHA256SUMS` 与 GitHub Release |
+| `Container Images` | `dev`/tag 或手动 | 发布 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`） |
+| `Android Widget` | `android-widget/` 变更或手动 | Android 原型 APK/AAB workflow artifact |
 
 镜像标签：
 
-- `dev` 分支：`ghcr.io/wang4386/cdt-monitor:dev`、`qninq/cdt-monitor:dev`
-- `main` 分支：`ghcr.io/wang4386/cdt-monitor:latest`、`qninq/cdt-monitor:latest`
-- Release：两个仓库均发布 `v2.x.x`、`2.x.x` 与 `2.x` 标签
+- `dev` 分支：`ghcr.io/xiamiyu123/cdt-pilot:dev`
+- Release：`ghcr.io/xiamiyu123/cdt-pilot:latest`、`v2.x.x`、`2.x.x` 与 `2.x` 标签
 
 ## 安全建议
 
