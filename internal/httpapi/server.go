@@ -146,8 +146,8 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 		"version":     s.build.Version,
 		"commit":      s.build.Commit,
 		"built_at":    s.build.BuiltAt,
-		"repository":  "https://github.com/wang4386/CDT-Monitor",
-		"release_url": "https://github.com/wang4386/CDT-Monitor/releases",
+		"repository":  "https://github.com/xiamiyu123/cdt-pilot",         // [cdt-pilot]
+		"release_url": "https://github.com/xiamiyu123/cdt-pilot/releases", // [cdt-pilot]
 	}
 	if r.URL.Query().Get("check") == "1" {
 		latest, err := latestRelease(r.Context(), s.build.Version)
@@ -483,7 +483,7 @@ func (s *Server) takePasskeySession(id, kind string) (passkeySession, bool) {
 }
 
 func latestRelease(ctx context.Context, version string) (string, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/wang4386/CDT-Monitor/releases/latest", nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/xiamiyu123/cdt-pilot/releases/latest", nil) // [cdt-pilot]
 	if err != nil {
 		return "", err
 	}

@@ -24,22 +24,22 @@ COPY --from=frontend /src/internal/web/dist ./internal/web/dist
 RUN mkdir -p /runtime-data && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
       -trimpath -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.builtAt=${BUILT_AT}" \
-      -o /cdt-monitor ./cmd/cdt-monitor
+      -o /cdt-pilot ./cmd/cdt-monitor
 
 FROM --platform=$BUILDPLATFORM alpine:3.21 AS certificates
 RUN apk add --no-cache ca-certificates
 
 FROM scratch
 ARG VERSION=dev
-LABEL org.opencontainers.image.title="CDT Monitor" \
-      org.opencontainers.image.description="阿里云 CDT 流量监控与实例自动化控制台" \
+LABEL org.opencontainers.image.title="CDT-Pilot" \
+      org.opencontainers.image.description="Aliyun CDT traffic monitor, multi-account pool rotation, Cloudflare DDNS & Komari plugin" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.source="https://github.com/wang4386/CDT-Monitor"
+      org.opencontainers.image.source="https://github.com/xiamiyu123/cdt-pilot"
 COPY --from=certificates /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=builder /cdt-monitor /cdt-monitor
+COPY --from=builder /cdt-pilot /cdt-pilot
 COPY --from=builder --chown=65532:65532 /runtime-data /data
 VOLUME ["/data"]
 EXPOSE 8080
 USER 65532:65532
-ENTRYPOINT ["/cdt-monitor"]
+ENTRYPOINT ["/cdt-pilot"]
 CMD ["serve"]

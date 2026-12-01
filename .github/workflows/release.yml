@@ -31,9 +31,12 @@ jobs:
           node-version: '22.x'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Build frontend
-        working-directory: web
-        run: npm ci --ignore-scripts && npm run build
+      - name: Build frontend & verify Komari plugin JS
+        run: |
+          (cd web && npm ci --ignore-scripts && npm run build)
+          grep -q './assets/' internal/web/dist/index.html
+          node --check komari-plugin/script.js
+          node komari-plugin/script.test.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: embedded-web
@@ -83,16 +86,16 @@ jobs:
           arch="$GOARCH"
           if [ -n "${GOARM:-}" ]; then arch="${GOARCH}v${GOARM}"; fi
           if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
-          name="cdt-monitor_${VERSION}_${GOOS}_${arch}"
+          archive="cdt-pilot_${VERSION}_${GOOS}_${arch}"
           CGO_ENABLED=0 go build -trimpath \
             -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.builtAt=github-run-${BUILT_AT}" \
-            -o "release/${name}${ext}" ./cmd/cdt-monitor
+            -o "release/cdt-pilot${ext}" ./cmd/cdt-monitor
           if [ "$GOOS" = "windows" ]; then
-            (cd release && zip "${name}.zip" "${name}${ext}")
+            (cd release && zip "${archive}.zip" "cdt-pilot${ext}")
           else
-            tar -C release -czf "release/${name}.tar.gz" "${name}${ext}"
+            tar -C release -czf "release/${archive}.tar.gz" "cdt-pilot${ext}"
           fi
-          rm "release/${name}${ext}"
+          rm "release/cdt-pilot${ext}"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.goos }}-${{ matrix.goarch }}-${{ matrix.goarm || 'default' }}
@@ -103,11 +106,19 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/download-artifact@v4
         with:
           path: release
           pattern: release-*
           merge-multiple: true
+      - name: Package Komari plugin bundle
+        env:
+          VERSION: ${{ inputs.tag || github.ref_name }}
+        run: |
+          (cd komari-plugin && zip -qr "../release/cdt-pilot-komari-plugin_${VERSION}.zip" komari-plugin.json script.js)
       - name: Generate checksums
         working-directory: release
         run: sha256sum * > SHA256SUMS
