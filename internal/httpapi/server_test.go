@@ -180,13 +180,22 @@ func TestStatusIncludesAssignedIPv6AndOmitsMissingIPv6(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
 	}
 	var payload struct {
-		Accounts []map[string]json.RawMessage `json:"accounts"`
+		Accounts       []map[string]json.RawMessage `json:"accounts"`
+		TotalFlowUsed  float64                      `json:"total_flow_used"`
+		TotalFlowTotal float64                      `json:"total_flow_total"`
 	}
 	if err = json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
 	}
 	if len(payload.Accounts) != 2 {
 		t.Fatalf("accounts = %#v", payload.Accounts)
+	}
+	if payload.TotalFlowUsed != 2 || payload.TotalFlowTotal != 400 {
+		t.Fatalf("totals = (%v, %v), want (2, 400)", payload.TotalFlowUsed, payload.TotalFlowTotal)
+	}
+	var scope string
+	if err = json.Unmarshal(payload.Accounts[0]["traffic_scope"], &scope); err != nil || scope == "" {
+		t.Fatalf("first traffic_scope = %q, err = %v", scope, err)
 	}
 	var ipv6 string
 	if err = json.Unmarshal(payload.Accounts[0]["public_ipv6"], &ipv6); err != nil || ipv6 != "2001:db8::1" {

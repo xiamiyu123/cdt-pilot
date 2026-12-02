@@ -548,14 +548,20 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "status_failed", err.Error())
 		return
 	}
-	etag := fmt.Sprintf(`W/"%d-%d"`, lastRun.Unix(), len(accounts))
+	totalUsed, totalQuota := engine.AggregateTraffic(accounts)
+	etag := fmt.Sprintf(`W/"%d-%d-%.2f-%.2f"`, lastRun.Unix(), len(accounts), totalUsed, totalQuota)
 	if r.Header.Get("If-None-Match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "private, max-age=15")
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": accounts, "system_last_run": lastRun})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"accounts":         accounts,
+		"system_last_run":  lastRun,
+		"total_flow_used":  totalUsed,
+		"total_flow_total": totalQuota,
+	})
 }
 
 func (s *Server) widgetSummary(w http.ResponseWriter, r *http.Request) {
@@ -565,20 +571,27 @@ func (s *Server) widgetSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type compact struct {
-		ID         int64     `json:"id"`
-		Name       string    `json:"name"`
-		Status     string    `json:"status"`
-		Used       float64   `json:"used"`
-		Total      float64   `json:"total"`
-		Percentage float64   `json:"percentage"`
-		Updated    time.Time `json:"updated_at"`
+		ID           int64     `json:"id"`
+		Name         string    `json:"name"`
+		TrafficScope string    `json:"traffic_scope,omitempty"`
+		Status       string    `json:"status"`
+		Used         float64   `json:"used"`
+		Total        float64   `json:"total"`
+		Percentage   float64   `json:"percentage"`
+		Updated      time.Time `json:"updated_at"`
 	}
 	items := make([]compact, 0, len(accounts))
 	for _, account := range accounts {
-		items = append(items, compact{ID: account.ID, Name: firstNonEmpty(account.Remark, account.Account), Status: account.InstanceStatus, Used: account.FlowUsed, Total: account.FlowTotal, Percentage: account.Percentage, Updated: account.LastUpdated})
+		items = append(items, compact{ID: account.ID, Name: firstNonEmpty(account.Remark, account.Account), TrafficScope: account.TrafficScope, Status: account.InstanceStatus, Used: account.FlowUsed, Total: account.FlowTotal, Percentage: account.Percentage, Updated: account.LastUpdated})
 	}
+	totalUsed, totalQuota := engine.AggregateTraffic(accounts)
 	w.Header().Set("Cache-Control", "private, max-age=30")
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": items, "updated_at": lastRun})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"accounts":    items,
+		"updated_at":  lastRun,
+		"total_used":  totalUsed,
+		"total_total": totalQuota,
+	})
 }
 
 func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {

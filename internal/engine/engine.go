@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -1157,7 +1158,7 @@ func (e *Engine) Summary(ctx context.Context) ([]domain.AccountSummary, time.Tim
 		}
 		percentage := usagePercent(account.TrafficUsed, account.MaxTraffic)
 		item := domain.AccountSummary{
-			ID: account.ID, Account: masked(account.AccessKeyID), Remark: account.Remark, Region: account.RegionID, RegionName: RegionName(account.RegionID),
+			ID: account.ID, Account: masked(account.AccessKeyID), TrafficScope: trafficScopeKey(account.AccessKeyID, account.RegionID), Remark: account.Remark, Region: account.RegionID, RegionName: RegionName(account.RegionID),
 			FlowTotal: account.MaxTraffic, FlowUsed: math.Round(account.TrafficUsed*100) / 100, Percentage: percentage, Threshold: config.TrafficThreshold,
 			OverThreshold: percentage >= float64(config.TrafficThreshold), InstanceStatus: account.InstanceStatus, PublicIP: account.PublicIP, PublicIPv6: account.PublicIPv6, LastUpdated: account.UpdatedAt,
 			Stale:     account.UpdatedAt.IsZero() || time.Since(account.UpdatedAt) > time.Duration(max(config.APIInterval*2, 180))*time.Second,
@@ -1186,6 +1187,69 @@ func (e *Engine) Summary(ctx context.Context) ([]domain.AccountSummary, time.Tim
 		result = append(result, item)
 	}
 	return result, lastRun, nil
+}
+
+func trafficScopeKey(accessKeyID, regionID string) string {
+	ak := strings.TrimSpace(accessKeyID)
+	if ak == "" {
+		return ""
+	}
+	class := aliyun.TrafficClass(strings.TrimSpace(regionID))
+	sum := sha256.Sum256([]byte(ak + "\x00" + class))
+	return fmt.Sprintf("%s:%x", class, sum[:8])
+}
+
+// AggregateTraffic sums used and total CDT traffic deduplicated by shared account+region class scope.
+func AggregateTraffic(accounts []domain.AccountSummary) (totalUsed, totalQuota float64) {
+	type poolAgg struct {
+		used      float64
+		quota     float64
+		updatedAt time.Time
+		hasTime   bool
+	}
+	byScope := make(map[string]poolAgg, len(accounts))
+	order := make([]string, 0, len(accounts))
+	for _, a := range accounts {
+		scope := strings.TrimSpace(a.TrafficScope)
+		if scope == "" {
+			scope = fmt.Sprintf("account:%d", a.ID)
+		}
+		hasTime := !a.LastUpdated.IsZero() && a.LastUpdated.Unix() > 0
+		prev, seen := byScope[scope]
+		if !seen {
+			order = append(order, scope)
+			byScope[scope] = poolAgg{
+				used:      a.FlowUsed,
+				quota:     a.FlowTotal,
+				updatedAt: a.LastUpdated,
+				hasTime:   hasTime,
+			}
+			continue
+		}
+		if a.FlowTotal > prev.quota {
+			prev.quota = a.FlowTotal
+		}
+		switch {
+		case hasTime && !prev.hasTime:
+			prev.used = a.FlowUsed
+			prev.updatedAt = a.LastUpdated
+			prev.hasTime = true
+		case hasTime && prev.hasTime && a.LastUpdated.After(prev.updatedAt):
+			prev.used = a.FlowUsed
+			prev.updatedAt = a.LastUpdated
+		case hasTime == prev.hasTime && (!hasTime || a.LastUpdated.Equal(prev.updatedAt)):
+			if a.FlowUsed > prev.used {
+				prev.used = a.FlowUsed
+			}
+		}
+		byScope[scope] = prev
+	}
+	for _, scope := range order {
+		agg := byScope[scope]
+		totalUsed += agg.used
+		totalQuota += agg.quota
+	}
+	return math.Round(totalUsed*100) / 100, math.Round(totalQuota*100) / 100
 }
 
 func RegionName(region string) string {

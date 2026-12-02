@@ -215,7 +215,14 @@ fun DashboardScreen(onOpenSettings: () -> Unit) {
                 }
             }
             if (accounts.isNotEmpty()) {
-                item { RingHeroCard(accounts, status?.systemLastRun.orEmpty()) }
+                item {
+                    RingHeroCard(
+                        accounts = accounts,
+                        lastRun = status?.systemLastRun.orEmpty(),
+                        totalFlowUsed = status?.totalFlowUsed,
+                        totalFlowTotal = status?.totalFlowTotal,
+                    )
+                }
                 if (chartAccount != null) {
                     item {
                         ChartCard(
@@ -324,11 +331,35 @@ private fun CardIcon(
     }
 }
 
+private fun parseTimestampMillis(raw: String): Long =
+    if (raw.isBlank()) 0L
+    else runCatching { java.time.Instant.parse(raw).toEpochMilli() }.getOrDefault(0L).coerceAtLeast(0L)
+
 /** White hero card: animated ring gauge + fleet traffic legend. */
 @Composable
-private fun RingHeroCard(accounts: List<CdtApi.StatusAccount>, lastRun: String) {
-    val used = accounts.sumOf { it.flowUsed }
-    val total = accounts.sumOf { it.flowTotal }
+private fun RingHeroCard(
+    accounts: List<CdtApi.StatusAccount>,
+    lastRun: String,
+    totalFlowUsed: Double? = null,
+    totalFlowTotal: Double? = null,
+) {
+    val byScope = linkedMapOf<String, Triple<Double, Double, Long>>()
+    for (account in accounts) {
+        val scope = account.trafficScope.trim().ifBlank { "account:${account.id}" }
+        val ts = parseTimestampMillis(account.lastUpdated)
+        val prev = byScope[scope]
+        if (prev == null) {
+            byScope[scope] = Triple(account.flowUsed, account.flowTotal, ts)
+        } else {
+            val nextQuota = maxOf(prev.second, account.flowTotal)
+            val useCandidate = (ts > 0L && (prev.third == 0L || ts > prev.third)) || (ts == prev.third && account.flowUsed > prev.first)
+            val nextUsed = if (useCandidate) account.flowUsed else prev.first
+            val nextTs = if (useCandidate) ts else prev.third
+            byScope[scope] = Triple(nextUsed, nextQuota, nextTs)
+        }
+    }
+    val used = totalFlowUsed ?: byScope.values.sumOf { it.first }
+    val total = totalFlowTotal ?: byScope.values.sumOf { it.second }
     val pct = if (total > 0) used / total * 100.0 else 0.0
     val running = accounts.count { it.isRunning() }
 

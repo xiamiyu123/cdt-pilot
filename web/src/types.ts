@@ -65,6 +65,7 @@ export type Config = {
 export type AccountSummary = {
   id: number
   account: string
+  traffic_scope?: string
   remark: string
   region: string
   region_name: string
@@ -93,7 +94,7 @@ export type AccountSummary = {
   daily_report_time?: string
 }
 
-export type StatusResponse = { accounts: AccountSummary[]; system_last_run: string }
+export type StatusResponse = { accounts: AccountSummary[]; system_last_run: string; total_flow_used?: number; total_flow_total?: number }
 export type Job = { id: string; status: 'queued' | 'running' | 'completed' | 'failed'; result?: string; error?: string }
 export type History = { hourly: { at: string; traffic: number }[]; daily: { at: string; traffic: number }[] }
 export type LogEntry = { id: number; type: string; message: string; created_at: string }

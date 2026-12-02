@@ -271,6 +271,8 @@ object CdtApi {
     data class StatusResponse(
         val accounts: List<StatusAccount>,
         val systemLastRun: String,
+        val totalFlowUsed: Double? = null,
+        val totalFlowTotal: Double? = null,
     )
 
     fun parseStatus(root: JSONObject): StatusResponse {
@@ -282,6 +284,7 @@ object CdtApi {
             accounts += StatusAccount(
                 id = raw.optLong("id", -1L),
                 account = raw.optString("account", ""),
+                trafficScope = raw.optString("traffic_scope", ""),
                 remark = raw.optString("remark", ""),
                 regionName = raw.optString("region_name", ""),
                 region = raw.optString("region", ""),
@@ -305,12 +308,18 @@ object CdtApi {
                 stale = raw.optBoolean("stale", false),
             )
         }
-        return StatusResponse(accounts, root.optString("system_last_run", ""))
+        return StatusResponse(
+            accounts = accounts,
+            systemLastRun = root.optString("system_last_run", ""),
+            totalFlowUsed = root.optNullableDouble("total_flow_used"),
+            totalFlowTotal = root.optNullableDouble("total_flow_total"),
+        )
     }
 
     data class StatusAccount(
         val id: Long,
         val account: String,
+        val trafficScope: String = "",
         val remark: String,
         val regionName: String,
         val region: String,
@@ -359,7 +368,7 @@ object CdtApi {
     )
 
     private fun JSONObject.optNullableDouble(name: String): Double? =
-        if (isNull(name)) null else optDouble(name, Double.NaN).takeUnless { it.isNaN() }
+        if (!has(name) || isNull(name)) null else optDouble(name, Double.NaN).takeIf { it.isFinite() }
 }
 
 private fun statusLabel(status: String): String = when {

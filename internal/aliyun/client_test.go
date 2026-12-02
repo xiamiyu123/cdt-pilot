@@ -20,7 +20,7 @@ func TestTrafficClass(t *testing.T) {
 		"ap-southeast-1": "international",
 	}
 	for region, expected := range cases {
-		if actual := trafficClass(region); actual != expected {
+		if actual := TrafficClass(region); actual != expected {
 			t.Fatalf("%s: got %s", region, actual)
 		}
 	}
