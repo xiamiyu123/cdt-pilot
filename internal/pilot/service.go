@@ -299,7 +299,7 @@ func (s *Service) loadPoolSnapshot(ctx context.Context, poolID int64) (*pool.Poo
 	// Inspect bound enabled DDNS records to determine required address families (A/AAAA) & inherited ProbePort.
 	var boundDDNS []ddns.RecordConfig
 	if s.isDDNSEnabled(ctx) {
-		if recs, rErr := s.store.ListDDNSRecords(ctx, false); rErr == nil {
+		if recs, rErr := s.store.ListPilotDDNSRecords(ctx, false); rErr == nil {
 			for _, rec := range recs {
 				if !rec.Enabled || rec.TargetType != "pool" || rec.TargetID != target.ID {
 					continue
@@ -474,7 +474,7 @@ func (s *Service) SwitchPool(ctx context.Context, poolID, targetAccountID int64)
 }
 
 func (s *Service) SyncDDNSRecord(ctx context.Context, recordID int64) error {
-	records, err := s.store.ListDDNSRecords(ctx, true)
+	records, err := s.store.ListPilotDDNSRecords(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -490,7 +490,7 @@ func (s *Service) SyncDDNSRecord(ctx context.Context, recordID int64) error {
 	}
 	ip4, ip6, _, probePort, err := s.resolveTarget(ctx, rec.TargetType, rec.TargetID, rec.ProbePort)
 	if err != nil {
-		_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
+		_ = s.store.UpdatePilotDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
 		return err
 	}
 	rCopy := *rec
@@ -500,7 +500,7 @@ func (s *Service) SyncDDNSRecord(ctx context.Context, recordID int64) error {
 }
 
 func (s *Service) SyncStandaloneDDNS(ctx context.Context) error {
-	records, err := s.store.ListDDNSRecords(ctx, true)
+	records, err := s.store.ListPilotDDNSRecords(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -597,7 +597,7 @@ func (s *Service) applyDDNSRecord(ctx context.Context, rec ddns.RecordConfig, ip
 	if strings.TrimSpace(targetIP) == "" {
 		if requireIP {
 			err := fmt.Errorf("target has no %s public IP yet", rec.RecordType)
-			_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
+			_ = s.store.UpdatePilotDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
 			return false, err
 		}
 		return false, nil
@@ -606,28 +606,28 @@ func (s *Service) applyDDNSRecord(ctx context.Context, rec ddns.RecordConfig, ip
 	if token == "" {
 		defTok, tErr := s.store.GetDefaultDDNSToken(ctx)
 		if tErr != nil {
-			_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, tErr.Error())
+			_ = s.store.UpdatePilotDDNSStatus(ctx, rec.ID, rec.LastIP, tErr.Error())
 			return false, tErr
 		}
 		token = strings.TrimSpace(defTok)
 	}
 	if token == "" {
 		err := errors.New("未配置 Cloudflare API Token")
-		_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
+		_ = s.store.UpdatePilotDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
 		return false, err
 	}
 	if rec.ProbePort > 0 {
 		if err := ddns.ProbeTCP(ctx, targetIP, rec.ProbePort, 5*time.Second); err != nil {
-			_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, "TCP probe failed: "+err.Error())
+			_ = s.store.UpdatePilotDDNSStatus(ctx, rec.ID, rec.LastIP, "TCP probe failed: "+err.Error())
 			return false, err
 		}
 	}
 	changed, err := s.ddnsClient.SyncRecord(ctx, token, rec.ZoneID, rec.Name, rec.RecordType, targetIP, rec.TTL, rec.Proxied)
 	if err != nil {
-		_ = s.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
+		_ = s.store.UpdatePilotDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
 		return false, err
 	}
-	_ = s.store.UpdateDDNSStatus(ctx, rec.ID, targetIP, "")
+	_ = s.store.UpdatePilotDDNSStatus(ctx, rec.ID, targetIP, "")
 	if changed {
 		_ = s.store.AddLog(ctx, "info", fmt.Sprintf("[DDNS] %s (%s) -> %s", rec.Name, rec.RecordType, targetIP))
 	}
@@ -783,7 +783,7 @@ func (s *Service) SyncDNS(ctx context.Context, poolID int64, ipv4, ipv6 string) 
 		return fmt.Errorf("pool #%d was disabled or deleted before DNS cutover", poolID)
 	}
 
-	records, err := s.store.ListDDNSRecords(ctx, true)
+	records, err := s.store.ListPilotDDNSRecords(ctx, true)
 	if err != nil {
 		return err
 	}

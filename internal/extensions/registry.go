@@ -36,6 +36,12 @@ type Extension interface {
 	Tick(ctx context.Context) error
 }
 
+// lifecycleAware allows Manager to bind per-extension generation cancellation
+// so disabling an extension cancels both scheduled ticks and in-flight manual syncs.
+type lifecycleAware interface {
+	SetLifecycleContext(wrap func(context.Context) (context.Context, context.CancelFunc))
+}
+
 // Manager owns extension discovery, enable/disable state, route registration, and periodic scheduling.
 type Manager struct {
 	store   *store.Store
@@ -72,6 +78,12 @@ func NewManager(st *store.Store, logger *slog.Logger, exts ...Extension) *Manage
 		}
 		m.exts = append(m.exts, ext)
 		m.byID[id] = ext
+		if la, ok := ext.(lifecycleAware); ok {
+			extID := id
+			la.SetLifecycleContext(func(parent context.Context) (context.Context, context.CancelFunc) {
+				return m.wrapExtensionContext(parent, extID)
+			})
+		}
 	}
 	return m
 }
@@ -232,6 +244,7 @@ func (m *Manager) RunOnce(ctx context.Context) {
 }
 
 var ErrExtensionNotFound = errors.New("extension not found")
+var ErrExtensionDisabled = errors.New("extension is disabled")
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

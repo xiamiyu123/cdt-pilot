@@ -368,7 +368,7 @@ func (s *Store) DeletePool(ctx context.Context, poolID int64) error {
 
 // --- Cloudflare DDNS Records ---
 
-func (s *Store) ListDDNSRecords(ctx context.Context, includeSecret bool) ([]ddns.RecordConfig, error) {
+func (s *Store) ListPilotDDNSRecords(ctx context.Context, includeSecret bool) ([]ddns.RecordConfig, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, zone_id, api_token, record_type, proxied, ttl, probe_port, target_type, target_id, enabled, last_ip, last_sync_at, last_error
 		FROM pilot_ddns_records ORDER BY id ASC`)
@@ -407,7 +407,7 @@ func (s *Store) ListDDNSRecords(ctx context.Context, includeSecret bool) ([]ddns
 	return out, rows.Err()
 }
 
-func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int64, error) {
+func (s *Store) SavePilotDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int64, error) {
 	rec.Name = strings.TrimSpace(rec.Name)
 	rec.ZoneID = strings.TrimSpace(rec.ZoneID)
 	rec.RecordType = strings.ToUpper(strings.TrimSpace(rec.RecordType))
@@ -465,13 +465,13 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 	return rec.ID, err
 }
 
-func (s *Store) UpdateDDNSStatus(ctx context.Context, id int64, ip, lastErr string) error {
+func (s *Store) UpdatePilotDDNSStatus(ctx context.Context, id int64, ip, lastErr string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE pilot_ddns_records SET last_ip=?, last_sync_at=?, last_error=? WHERE id=?`,
 		ip, time.Now().UTC().Unix(), lastErr, id)
 	return err
 }
 
-func (s *Store) DeleteDDNSRecord(ctx context.Context, id int64) error {
+func (s *Store) DeletePilotDDNSRecord(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM pilot_ddns_records WHERE id=?`, id)
 	return err
 }

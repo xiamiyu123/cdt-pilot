@@ -11,6 +11,7 @@ export type ExtensionStatus = {
   description: string
   version: string
   category: string
+  permissions?: string[]
   enabled: boolean
 }
 
@@ -21,7 +22,7 @@ export function ExtensionsSettings({
 }: {
   notify: Notify
   onStatusChange?: (extensions: ExtensionStatus[]) => void
-  onOpenExtension?: (id: 'pools' | 'ddns' | 'komari') => void
+  onOpenExtension?: (id: string) => void
 }) {
   const [extensions, setExtensions] = useState<ExtensionStatus[]>([])
   const [loading, setLoading] = useState(true)
@@ -71,7 +72,7 @@ export function ExtensionsSettings({
         </div>
       </div>
       <p className="inline-hint" style={{ marginBottom: 14 }}>
-        按需启用流量池轮换、Cloudflare DDNS 与 Komari 联动模块。停用状态下不占用后台调度，且对应 API 保持关闭。
+        内置扩展默认处于停用状态，未启用时不会加载模块脚本，也不会执行任何后台轮询或对外网络请求；启用后将在顶部出现对应的独立设置标签页。
       </p>
 
       {loading && extensions.length === 0 ? (
@@ -91,11 +92,11 @@ export function ExtensionsSettings({
                 <p className="ext-card__desc">{ext.description}</p>
               </div>
               <div className="ext-card__actions">
-                {ext.enabled && onOpenExtension && (ext.id === 'pools' || ext.id === 'ddns' || ext.id === 'komari') && (
+                {ext.enabled && onOpenExtension && (
                   <button
                     type="button"
                     className="button button--secondary button--small"
-                    onClick={() => onOpenExtension(ext.id as 'pools' | 'ddns' | 'komari')}
+                    onClick={() => onOpenExtension(ext.id)}
                   >
                     <SlidersHorizontal />
                     配置

@@ -41,17 +41,19 @@ type contextKey string
 const principalKey contextKey = "principal"
 
 type Server struct {
-	store      *store.Store
-	engine     *engine.Engine
-	pilot      *pilot.Service      // [cdt-pilot]
-	extensions *extensions.Manager // [cdt-pilot]
-	logger     *slog.Logger
-	assets   fs.FS
-	handler  http.Handler
-	mu       sync.Mutex
-	limits   map[string]*rateWindow
-	passkeys map[string]passkeySession
-	build    BuildInfo
+	store        *store.Store
+	engine       *engine.Engine
+	pilot        *pilot.Service      // [cdt-pilot]
+	extensions   *extensions.Manager // [cdt-pilot]
+	logger       *slog.Logger
+	assets       fs.FS
+	handler      http.Handler
+	mu           sync.Mutex
+	limits       map[string]*rateWindow
+	passkeys     map[string]passkeySession
+	backupTokens map[string]time.Time
+	restartFunc  func()
+	build        BuildInfo
 }
 
 type BuildInfo struct {
@@ -79,12 +81,22 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	if len(build) > 0 {
 		info = build[0]
 	}
-	s := &Server{store: st, engine: eng, assets: assets, logger: logger, limits: make(map[string]*rateWindow), passkeys: make(map[string]passkeySession), build: info}
+	s := &Server{store: st, engine: eng, assets: assets, logger: logger, limits: make(map[string]*rateWindow), passkeys: make(map[string]passkeySession), backupTokens: make(map[string]time.Time), build: info}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("GET /api/v1/system/init-status", s.initStatus)
 	mux.Handle("GET /api/v1/system/info", s.require("admin", http.HandlerFunc(s.systemInfo)))
+	mux.Handle("GET /api/v1/system/storage", s.require("admin", http.HandlerFunc(s.storageInfo)))
+	mux.Handle("POST /api/v1/backup/export", s.require("admin", http.HandlerFunc(s.exportBackup)))
+	mux.Handle("POST /api/v1/backup/import", s.require("admin", http.HandlerFunc(s.importBackup)))
+	mux.Handle("POST /api/v1/backup/restart", s.require("admin", http.HandlerFunc(s.restartForImport)))
+	mux.Handle("POST /api/v1/backup/passkeys/begin", s.require("admin", http.HandlerFunc(s.beginBackupPasskey)))
+	mux.Handle("POST /api/v1/backup/passkeys/complete", s.require("admin", http.HandlerFunc(s.completeBackupPasskey)))
+	mux.Handle("POST /api/v1/backup/cloud/test", s.require("admin", http.HandlerFunc(s.cloudTest)))
+	mux.Handle("POST /api/v1/backup/cloud/upload", s.require("admin", http.HandlerFunc(s.cloudUpload)))
+	mux.Handle("GET /api/v1/backup/cloud/list", s.require("admin", http.HandlerFunc(s.cloudList)))
+	mux.Handle("POST /api/v1/backup/cloud/download", s.require("admin", http.HandlerFunc(s.cloudDownload)))
 	mux.HandleFunc("POST /api/v1/setup", s.setup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	mux.HandleFunc("POST /api/v1/auth/passkeys/begin", s.beginPasskeyLogin)
@@ -119,6 +131,13 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	s.handler = s.securityHeaders(s.recover(mux))
 	return s
 }
+
+// SetRestartFunc wires the process-level graceful shutdown used by the
+// backup import flow. main supplies it; without it the restart endpoint
+// reports that a manual restart is required.
+func (s *Server) SetRestartFunc(fn func()) { s.restartFunc = fn }
+
+func (s *Server) Extensions() *extensions.Manager { return s.extensions }
 
 func (s *Server) Handler() http.Handler { return s.handler }
 
@@ -993,6 +1012,18 @@ func applyConfigDefaults(config *domain.Config) {
 	if config.DailyReportTime == "" {
 		config.DailyReportTime = "22:00"
 	}
+	if config.Backup.WebDAVDir == "" {
+		config.Backup.WebDAVDir = "cdt-monitor"
+	}
+	if config.Backup.FTPDir == "" {
+		config.Backup.FTPDir = "cdt-monitor"
+	}
+	if config.Backup.ScheduleTime == "" {
+		config.Backup.ScheduleTime = "03:30"
+	}
+	if config.Backup.Retention == 0 {
+		config.Backup.Retention = 7
+	}
 	if config.Notifications.Email.Port == 0 {
 		config.Notifications.Email.Port = 465
 	}
@@ -1047,6 +1078,8 @@ func scrubConfig(config *domain.Config) {
 	config.Notifications.Telegram.ProxyPass = ""
 	config.Notifications.Webhook.Headers = ""
 	config.Notifications.Webhook.Secret = ""
+	config.Backup.WebDAVPassword = ""
+	config.Backup.FTPPassword = ""
 	for index := range config.Accounts {
 		config.Accounts[index].AccessKeySecret = ""
 	}

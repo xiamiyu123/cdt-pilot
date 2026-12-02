@@ -18,21 +18,32 @@ import (
 const defaultCloudflareAPI = "https://api.cloudflare.com/client/v4"
 
 type RecordConfig struct {
-	ID              int64     `json:"id"`
-	Name            string    `json:"name"`
-	ZoneID          string    `json:"zone_id"`
-	APIToken        string    `json:"api_token,omitempty"`
-	TokenConfigured bool      `json:"token_configured"`
-	RecordType      string    `json:"record_type"` // "A" or "AAAA"
-	Proxied         bool      `json:"proxied"`
-	TTL             int       `json:"ttl"`
-	ProbePort       int       `json:"probe_port"`
-	TargetType      string    `json:"target_type"` // "account" or "pool"
-	TargetID        int64     `json:"target_id"`
-	Enabled         bool      `json:"enabled"`
-	LastIP          string    `json:"last_ip,omitempty"`
-	LastSyncAt      time.Time `json:"last_sync_at,omitempty"`
-	LastError       string    `json:"last_error,omitempty"`
+	ID              int64  `json:"id"`
+	Name            string `json:"name"`
+	ZoneID          string `json:"zone_id"`
+	APIToken        string `json:"api_token,omitempty"`
+	TokenConfigured bool   `json:"token_configured"`
+	// ProviderAccountID references a ddns_provider_accounts row; 0 means the
+	// legacy Cloudflare path (record token or the global default token).
+	ProviderAccountID  int64     `json:"provider_account_id"`
+	Provider           string    `json:"provider,omitempty"` // resolved from the account, display only
+	Color              string    `json:"color"`
+	Strategy           string    `json:"strategy"`
+	BalanceThresholdGB float64   `json:"balance_threshold_gb"`
+	ExhaustPercent     float64   `json:"exhaust_percent"`
+	RecordType         string    `json:"record_type"` // "A" or "AAAA"
+	Proxied            bool      `json:"proxied"`
+	TTL                int       `json:"ttl"`
+	ProbePort          int       `json:"probe_port"`
+	AccountID          int64     `json:"account_id"`
+	AccountIDs         []int64   `json:"account_ids,omitempty"`
+	ActiveAccountID    int64     `json:"active_account_id,omitempty"`
+	TargetType         string    `json:"target_type,omitempty"` // [cdt-pilot] "account" or "pool"
+	TargetID           int64     `json:"target_id,omitempty"`   // [cdt-pilot]
+	Enabled            bool      `json:"enabled"`
+	LastIP             string    `json:"last_ip,omitempty"`
+	LastSyncAt         time.Time `json:"last_sync_at,omitempty"`
+	LastError          string    `json:"last_error,omitempty"`
 }
 
 type CloudflareClient struct {
@@ -65,6 +76,17 @@ func NewCloudflareClient(opts ...Option) *CloudflareClient {
 		opt(c)
 	}
 	return c
+}
+
+// ValidateTTL checks Cloudflare DNS TTL rules: 0 defaults to 60, 1 is Auto, or 60..86400.
+func ValidateTTL(ttl int) (int, error) {
+	if ttl == 0 {
+		return 60, nil
+	}
+	if ttl == 1 || (ttl >= 60 && ttl <= 86400) {
+		return ttl, nil
+	}
+	return 0, fmt.Errorf("ttl must be 1 (auto) or between 60 and 86400 seconds (got %d)", ttl)
 }
 
 type cfRecord struct {
@@ -102,11 +124,29 @@ func (c *CloudflareClient) SyncRecord(ctx context.Context, token, zoneID, name, 
 	if token == "" || zoneID == "" || name == "" || ip == "" {
 		return false, errors.New("missing required cloudflare dns parameters")
 	}
-	if recordType != "A" && recordType != "AAAA" {
+	parsedIP := net.ParseIP(ip)
+	if parsedIP == nil {
+		return false, fmt.Errorf("invalid ip address: %s", ip)
+	}
+	switch recordType {
+	case "A":
+		if parsedIP.To4() == nil {
+			return false, fmt.Errorf("record type A requires IPv4 address, got %s", ip)
+		}
+	case "AAAA":
+		if parsedIP.To4() != nil {
+			return false, fmt.Errorf("record type AAAA requires IPv6 address, got %s", ip)
+		}
+	default:
 		return false, fmt.Errorf("unsupported record type: %s", recordType)
 	}
-	if ttl <= 0 {
-		ttl = 60
+	validTTL, err := ValidateTTL(ttl)
+	if err != nil {
+		return false, err
+	}
+	// Cloudflare enforces Auto (TTL=1) for all proxied DNS records.
+	if proxied {
+		validTTL = 1
 	}
 
 	existing, err := c.findRecord(ctx, token, zoneID, name, recordType)
@@ -118,16 +158,17 @@ func (c *CloudflareClient) SyncRecord(ctx context.Context, token, zoneID, name, 
 		"type":    recordType,
 		"name":    name,
 		"content": ip,
-		"ttl":     ttl,
+		"ttl":     validTTL,
 		"proxied": proxied,
 	}
 
 	if existing != nil {
-		if equalIP(existing.Content, ip) && existing.Proxied == proxied && (existing.TTL == ttl || (proxied && existing.TTL == 1)) {
+		if equalIP(existing.Content, ip) && existing.Proxied == proxied && (existing.TTL == validTTL || (proxied && existing.TTL == 1)) {
 			return false, nil
 		}
+		// Use PATCH rather than PUT so existing Cloudflare metadata (comment/tags) is preserved.
 		endpoint := fmt.Sprintf("%s/zones/%s/dns_records/%s", c.baseURL, url.PathEscape(zoneID), url.PathEscape(existing.ID))
-		if err := c.writeRecord(ctx, http.MethodPut, endpoint, token, payload); err != nil {
+		if err := c.writeRecord(ctx, http.MethodPatch, endpoint, token, payload); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -171,6 +212,9 @@ func (c *CloudflareClient) findRecord(ctx context.Context, token, zoneID, name, 
 	}
 	if len(parsed.Result) == 0 {
 		return nil, nil
+	}
+	if len(parsed.Result) > 1 {
+		return nil, fmt.Errorf("found %d %s records for %s; refusing to overwrite ambiguous DNS record", len(parsed.Result), recordType, name)
 	}
 	rec := parsed.Result[0]
 	return &rec, nil
@@ -243,4 +287,110 @@ func ProbeTCP(ctx context.Context, ip string, port int, timeout time.Duration) e
 	}
 	_ = conn.Close()
 	return nil
+}
+
+// --- Provider interface implementation (account-backed records) ---
+
+type cfZone struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type cfZonesResponse struct {
+	Success    bool      `json:"success"`
+	Errors     []cfError `json:"errors"`
+	Result     []cfZone  `json:"result"`
+	ResultInfo struct {
+		TotalCount int `json:"total_count"`
+	} `json:"result_info"`
+}
+
+// ListZones returns zones visible to the token, optionally filtered by an
+// exact zone name. It also reports the total count for validation summaries.
+func (c *CloudflareClient) ListZones(ctx context.Context, token, name string) ([]cfZone, int, error) {
+	endpoint := fmt.Sprintf("%s/zones?per_page=50", c.baseURL)
+	if strings.TrimSpace(name) != "" {
+		endpoint += "&name=" + url.QueryEscape(strings.TrimSpace(name))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, 0, fmt.Errorf("cloudflare list zones failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var parsed cfZonesResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, 0, err
+	}
+	if !parsed.Success {
+		return nil, 0, formatCFErrors(parsed.Errors)
+	}
+	return parsed.Result, parsed.ResultInfo.TotalCount, nil
+}
+
+type cloudflareProvider struct {
+	client *CloudflareClient
+}
+
+func (p *cloudflareProvider) ID() string { return "cloudflare" }
+
+func (p *cloudflareProvider) token(creds map[string]string) (string, error) {
+	return requireCreds("cloudflare", creds, "api_token")
+}
+
+func (p *cloudflareProvider) Validate(ctx context.Context, creds map[string]string) (string, error) {
+	token, err := p.token(creds)
+	if err != nil {
+		return "", err
+	}
+	zones, total, err := p.client.ListZones(ctx, token, "")
+	if err != nil {
+		return "", err
+	}
+	names := make([]string, 0, len(zones))
+	for _, z := range zones {
+		names = append(names, z.Name)
+	}
+	return summarizeZones(names, total), nil
+}
+
+func (p *cloudflareProvider) ResolveZone(ctx context.Context, creds map[string]string, fqdn string) (Zone, error) {
+	token, err := p.token(creds)
+	if err != nil {
+		return Zone{}, err
+	}
+	for _, candidate := range zoneCandidates(fqdn) {
+		zones, _, err := p.client.ListZones(ctx, token, candidate)
+		if err != nil {
+			return Zone{}, err
+		}
+		for _, z := range zones {
+			if strings.EqualFold(z.Name, candidate) {
+				return Zone{ID: z.ID, Name: z.Name}, nil
+			}
+		}
+	}
+	return Zone{}, fmt.Errorf("Cloudflare 账号下未找到 %s 所属的 Zone", fqdn)
+}
+
+func (p *cloudflareProvider) SyncRecord(ctx context.Context, creds map[string]string, zone Zone, fqdn, recordType, ip string, ttl int, proxied bool) (bool, error) {
+	token, err := p.token(creds)
+	if err != nil {
+		return false, err
+	}
+	if zone.ID == "" {
+		return false, errors.New("Cloudflare Zone ID 为空")
+	}
+	return p.client.SyncRecord(ctx, token, zone.ID, fqdn, recordType, ip, ttl, proxied)
 }

@@ -463,6 +463,9 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 		if detailsErr == nil && statusErr == nil && account.InstanceID != "" {
 			ipUpdatedAt := time.Now().UTC()
 			err = e.store.UpdateRuntimeWithIPs(rtCtx, account.ID, traffic, status, details.PublicIP, details.PublicIPv6, ipUpdatedAt, updatedAt)
+			if err == nil {
+				_ = e.store.SetAccountIPv6Verified(rtCtx, account.ID, details.IPv6Error == nil)
+			}
 			if rtCancel != nil {
 				rtCancel()
 			}
@@ -471,6 +474,9 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			}
 			account.PublicIP, account.PublicIPv6, account.PublicIPUpdatedAt = details.PublicIP, details.PublicIPv6, ipUpdatedAt
 		} else {
+			if account.InstanceID != "" {
+				_ = e.store.SetAccountIPv6Verified(rtCtx, account.ID, false)
+			}
 			err = e.store.UpdateRuntime(rtCtx, account.ID, traffic, status, updatedAt)
 			if rtCancel != nil {
 				rtCancel()

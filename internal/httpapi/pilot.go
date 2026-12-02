@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/wang4386/CDT-Monitor/internal/ddns"
@@ -15,10 +14,6 @@ import (
 
 func (s *Server) SetPilotService(ps *pilot.Service) {
 	s.pilot = ps
-}
-
-func (s *Server) Extensions() *extensions.Manager {
-	return s.extensions
 }
 
 func (s *Server) registerPilotRoutes(mux *http.ServeMux) {
@@ -52,17 +47,9 @@ func (s *Server) registerPilotRoutes(mux *http.ServeMux) {
 		},
 	)
 
-	ddnsExt := extensions.NewPilotModule(
-		extensions.Metadata{
-			ID:          "ddns",
-			Name:        "Cloudflare DDNS",
-			Description: "绑定流量池或单机公网 IPv4 / IPv6，自动同步 Cloudflare DNS 解析记录（支持全局默认密钥与 TCP 探活）",
-			Version:     "1.0.0",
-			Category:    "network",
-		},
+	ddnsExt := extensions.WrapExtension(
+		extensions.NewDDNSExtension(s.store, s.logger),
 		func(m *http.ServeMux, guard extensions.GuardFunc) {
-			m.Handle("GET /api/v1/extensions/ddns/config", guard(s.pilotGetDDNSConfig))
-			m.Handle("PUT /api/v1/extensions/ddns/config", guard(s.pilotSaveDDNSConfig))
 			m.Handle("GET /api/v1/pilot/ddns", guard(s.pilotListDDNS))
 			m.Handle("POST /api/v1/pilot/ddns", guard(s.pilotSaveDDNS))
 			m.Handle("PUT /api/v1/pilot/ddns/{id}", guard(s.pilotSaveDDNS))
@@ -282,41 +269,8 @@ func (s *Server) pilotClearDebugTrafficOverrides(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, map[string]any{"cleared_all": true})
 }
 
-func (s *Server) pilotGetDDNSConfig(w http.ResponseWriter, r *http.Request) {
-	configured, err := s.store.HasDefaultDDNSToken(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "get_ddns_config_failed", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"default_token_configured": configured})
-}
-
-func (s *Server) pilotSaveDDNSConfig(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		APIToken string `json:"api_token"`
-		Clear    bool   `json:"clear"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
-		return
-	}
-	token := strings.TrimSpace(req.APIToken)
-	if !req.Clear && token == "" {
-		writeError(w, http.StatusBadRequest, "missing_token", "Cloudflare API Token 不能为空")
-		return
-	}
-	if req.Clear {
-		token = ""
-	}
-	if err := s.store.SetDefaultDDNSToken(r.Context(), token); err != nil {
-		writeError(w, http.StatusInternalServerError, "save_ddns_config_failed", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"default_token_configured": !req.Clear})
-}
-
 func (s *Server) pilotListDDNS(w http.ResponseWriter, r *http.Request) {
-	records, err := s.store.ListDDNSRecords(r.Context(), false)
+	records, err := s.store.ListPilotDDNSRecords(r.Context(), false)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "list_ddns_failed", err.Error())
 		return
@@ -339,7 +293,7 @@ func (s *Server) pilotSaveDDNS(w http.ResponseWriter, r *http.Request) {
 	} else {
 		req.ID = 0
 	}
-	id, err := s.store.SaveDDNSRecord(r.Context(), req)
+	id, err := s.store.SavePilotDDNSRecord(r.Context(), req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "save_ddns_failed", err.Error())
 		return
@@ -352,7 +306,7 @@ func (s *Server) pilotDeleteDDNS(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.store.DeleteDDNSRecord(r.Context(), id); err != nil {
+	if err := s.store.DeletePilotDDNSRecord(r.Context(), id); err != nil {
 		writeError(w, http.StatusInternalServerError, "delete_ddns_failed", err.Error())
 		return
 	}
